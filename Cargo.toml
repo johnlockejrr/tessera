@@ -187,6 +187,7 @@ tessera-routes = { path = "frontend/routes" }
 tessera-parity = { path = "tools/parity" }
 tessera-profile = { path = "engine/plan/profile" }
 tessera-run = { path = "engine/plan/run" }
+tessera-resident = { path = "engine/rules/resident" }
 tessera-run-device = { path = "engine/plan/run-device" }
 tessera-run-rank = { path = "engine/plan/run/rank" }
 tessera-script = { path = "frontend/script" }

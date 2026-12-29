@@ -50,6 +50,27 @@ pub trait Residency {
     fn page(&self, size: usize) -> usize;
 }
 
+/// Streams beside lane 0. Each thread has an active lane.
+pub trait Lanes {
+    /// Makes `lane` active.
+    fn select(&self, lane: u8);
+    /// The active lane.
+    fn active(&self) -> u8;
+    /// Records sync event `slot` on `lane`.
+    fn record(&self, lane: u8, slot: usize) -> Result<(), Error>;
+    /// Makes `lane` wait on sync event `slot`.
+    fn wait(&self, lane: u8, slot: usize) -> Result<(), Error>;
+}
+
+/// Selects a lane again on drop.
+struct Restore<'a>(&'a dyn Lanes, u8);
+
+impl Drop for Restore<'_> {
+    fn drop(&mut self) {
+        self.0.select(self.1);
+    }
+}
+
 /// The lane host copies queue on, below compute priority.
 pub const COPY_LANE: u8 = 2;
 
@@ -301,27 +322,24 @@ pub trait Device: Clone + Send + Sync + 'static {
         false
     }
 
-    /// Whether this device supports concurrent execution lanes.
-    fn has_lanes(&self) -> bool {
-        false
+    /// Concurrent execution lanes, where supported.
+    fn lanes(&self) -> Option<&dyn Lanes> {
+        None
     }
 
-    /// Selects the active execution lane on this thread.
-    fn set_lane(&self, _lane: u8) {}
-
-    /// Active execution lane on this thread (`0` = default).
+    /// This thread's lane, or 0 on a device without lanes.
     fn active_lane(&self) -> u8 {
-        0
+        self.lanes().map_or(0, |l| l.active())
     }
 
-    /// Records sync event `slot` on `lane`.
-    fn record_lane(&self, _lane: u8, _slot: usize) -> Result<(), Error> {
-        Ok(())
-    }
-
-    /// Makes `lane` wait on sync event `slot`.
-    fn wait_lane(&self, _lane: u8, _slot: usize) -> Result<(), Error> {
-        Ok(())
+    /// Runs `f` on `lane`, or on lane 0 without lanes.
+    fn on_lane<T>(&self, lane: u8, f: impl FnOnce() -> T) -> T {
+        let _restore = self.lanes().map(|l| {
+            let back = Restore(l, l.active());
+            l.select(lane);
+            back
+        });
+        f()
     }
 
     /// Whether this device supports concurrent encoding with explicit barriers.
@@ -526,6 +544,18 @@ struct FenceState {
     who: u64,
 }
 
+impl FenceState {
+    /// Fails when another thread's local queue holds pending work.
+    fn check_thread<D: Device>(&self) -> Result<(), Error> {
+        let pending = self.work_need != 0 || self.all_need != 0;
+        if pending && self.who != 0 && self.who != host_thread_id() {
+            let msg = "queued device work belongs to another host thread";
+            return Err(D::error(msg.into()));
+        }
+        Ok(())
+    }
+}
+
 /// Synchronizes host-mapped buffer access after queued device work.
 #[derive(Default)]
 pub struct QueueFence {
@@ -601,20 +631,14 @@ impl QueueFence {
         }
         let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         self.check_poison(ctx)?;
-        if (st.work_need != 0 || st.all_need != 0) && st.who != 0 && st.who != host_thread_id() {
-            return Err(D::error(
-                "queued device work belongs to another host thread".into(),
-            ));
-        }
-        Ok(())
+        st.check_thread::<D>()
     }
 
     /// Clears the fence after the runner drained all streams.
     pub fn clear(&self) {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        *st = FenceState::default();
         self.poisoned.store(false, Ordering::Release);
-        self.pending.store(0, Ordering::Release);
+        self.clear_locked(&mut st);
     }
 
     /// Clears work-lane tickets while keeping overlap tickets and poison.
@@ -661,11 +685,7 @@ impl QueueFence {
         if st.work_need == 0 && st.all_need == 0 {
             return Ok(());
         }
-        if st.who != 0 && st.who != host_thread_id() {
-            return Err(D::error(
-                "queued device work belongs to another host thread".into(),
-            ));
-        }
+        st.check_thread::<D>()?;
         if st.all_need != 0 {
             if st.all_need != u64::MAX && ctx.finished_ticket() >= st.all_need {
                 st.all_need = 0;
@@ -742,13 +762,8 @@ impl<D: Device> DeviceBuffer<D> {
     /// Pinned host memory the device maps.
     pub fn pinned(ctx: &D, size: usize) -> Result<Self, Error> {
         let (host, ptr) = ctx.pin(size)?;
-        Ok(Self::from_raw(
-            ctx,
-            ptr,
-            size,
-            NonNull::new(host as *mut u8),
-            0,
-        ))
+        let host = NonNull::new(host as *mut u8);
+        Ok(Self::from_raw(ctx, ptr, size, host, 0))
     }
 
     /// Carveout bytes backing this buffer.
@@ -837,21 +852,19 @@ impl<D: Device> DeviceBuffer<D> {
         self.ctx.download(self.ptr, bytes)
     }
 
-    fn host_direct(&self) -> Result<Option<NonNull<u8>>, tessera_mem::Error> {
+    fn host_direct(&self) -> Result<Option<NonNull<u8>>, Error> {
         let Some(host) = self
             .host
             .filter(|_| D::BACKEND != Backend::Metal || !self.ctx.capturing())
         else {
             return Ok(None);
         };
-        self.sync_host()
-            .map_err(|e| tessera_mem::Error::Device(e.to_string()))?;
+        self.sync_host()?;
         Ok(Some(host))
     }
 
-    fn checked_dev_ptr(&self, at: usize) -> Result<u64, tessera_mem::Error> {
-        self.check_sync()
-            .map_err(|e| tessera_mem::Error::Device(e.to_string()))?;
+    fn checked_dev_ptr(&self, at: usize) -> Result<u64, Error> {
+        self.check_sync()?;
         Ok(self
             .ptr
             .checked_add(at as u64)
@@ -886,28 +899,24 @@ impl<D: Device> DeviceBuffer<D> {
     }
 }
 
-/// Device memory for a zone, mapped when shared.
-impl<D: Device> tessera_mem::Backing for DeviceBuffer<D> {
-    fn bytes(&self) -> usize {
-        self.size
-    }
-
-    fn mapped(&self) -> Option<&[u8]> {
+/// Host access, direct when the memory is mapped.
+impl<D: Device> DeviceBuffer<D> {
+    pub fn mapped(&self) -> Option<&[u8]> {
         let at = self.host()?;
         // The mapping lives as long as the allocation.
         Some(unsafe { std::slice::from_raw_parts(at.as_ptr(), self.size) })
     }
 
-    fn mapped_mut(&mut self) -> Option<&mut [u8]> {
+    pub fn mapped_mut(&mut self) -> Option<&mut [u8]> {
         let at = self.host()?;
         Some(unsafe { std::slice::from_raw_parts_mut(at.as_ptr(), self.size) })
     }
 
-    fn queue_safe(&self) -> bool {
+    pub fn queue_safe(&self) -> bool {
         self.host.is_none() || self.fence.is_some()
     }
 
-    fn upload(&mut self, at: usize, bytes: &[u8]) -> Result<(), tessera_mem::Error> {
+    pub fn upload(&mut self, at: usize, bytes: &[u8]) -> Result<(), Error> {
         let end = self.checked_end(at, bytes.len());
         if let Some(host) = self.host_direct()? {
             // SAFETY: `host` covers `self.size` bytes, checked by `assert_fits`.
@@ -916,12 +925,10 @@ impl<D: Device> tessera_mem::Backing for DeviceBuffer<D> {
             return Ok(());
         }
         let ptr = self.checked_dev_ptr(at)?;
-        self.ctx
-            .upload(ptr, bytes)
-            .map_err(|e| tessera_mem::Error::Device(e.to_string()))
+        self.ctx.upload(ptr, bytes)
     }
 
-    fn download(&self, at: usize, out: &mut [u8]) -> Result<(), tessera_mem::Error> {
+    pub fn download(&self, at: usize, out: &mut [u8]) -> Result<(), Error> {
         let end = self.checked_end(at, out.len());
         if let Some(host) = self.host_direct()? {
             // SAFETY: `host` covers `self.size` bytes, checked by `assert_fits`.
@@ -930,38 +937,27 @@ impl<D: Device> tessera_mem::Backing for DeviceBuffer<D> {
             return Ok(());
         }
         let ptr = self.checked_dev_ptr(at)?;
-        self.ctx
-            .download(ptr, out)
-            .map_err(|e| tessera_mem::Error::Device(e.to_string()))
+        self.ctx.download(ptr, out)
     }
 
-    fn copy_from(
+    pub fn copy_from(
         &mut self,
         dst_at: usize,
-        src: &dyn tessera_mem::Backing,
+        src: &Self,
         src_at: usize,
         len: usize,
-    ) -> Option<Result<(), tessera_mem::Error>> {
-        let src = src.as_any().downcast_ref::<Self>()?;
+    ) -> Result<(), Error> {
         let _ = (self.checked_end(dst_at, len), src.checked_end(src_at, len));
         if len == 0 {
-            return Some(Ok(()));
+            return Ok(());
         }
-        let map = |e: Error| tessera_mem::Error::Device(e.to_string());
         let dst = self.ptr.checked_add(dst_at as u64).expect("dst overflow");
         let src_ptr = src.ptr.checked_add(src_at as u64).expect("src overflow");
-        Some((|| {
-            self.check_sync().map_err(map)?;
-            src.check_sync().map_err(map)?;
-            self.ctx.finish().map_err(map)?;
-            self.ctx.copy_d2d(dst, src_ptr, len).map_err(map)?;
-            self.ctx.finish().map_err(map)?;
-            Ok(())
-        })())
-    }
-
-    fn as_any(&self) -> &dyn std::any::Any {
-        self
+        self.check_sync()?;
+        src.check_sync()?;
+        self.ctx.finish()?;
+        self.ctx.copy_d2d(dst, src_ptr, len)?;
+        self.ctx.finish().map(drop)
     }
 }
 
