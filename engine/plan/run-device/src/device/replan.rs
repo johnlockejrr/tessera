@@ -533,12 +533,15 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         {
             self.stash.clear();
         }
+        let resizing_kept = self.ctx.unified() && !self.base.held.replaced_kept(plan).is_empty();
+        let need_drop_scratch = (resizing_kept && drop_saves > 0)
+            || avail.is_some_and(|l| {
+                pre + pager_bytes + reserve(self) > l && pre_after + pager_min + reserve(self) <= l
+            });
         if (drop_saves > 0 || pre_after < pre)
             && !plan.zoned()
             && (pending || plan.id == 0 || plan.id != self.base.plan.id)
-            && avail.is_some_and(|l| {
-                pre + pager_bytes + reserve(self) > l && pre_after + pager_min + reserve(self) <= l
-            })
+            && need_drop_scratch
         {
             if self.pager.is_some() {
                 crate::pause_grid(&mut sum).map_err(|e| undo(self, e))?;
