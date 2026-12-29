@@ -8,7 +8,7 @@ use tessera_graph_passes::shard;
 use tessera_interp::{Tensor, run};
 use tessera_lower::form::BF16_FORM;
 use tessera_lower::{Reads, Weight, lower};
-use tessera_run::Loopback;
+use tessera_run_rank::Loopback;
 use tessera_run_device::testing::runs;
 use tessera_testkit::{Noise, cosine_f32, max_abs_diff, weights};
 

@@ -35,6 +35,7 @@ tessera-models = { workspace = true }
 tessera-p2p-ce = { workspace = true }
 tessera-recipe = { workspace = true }
 tessera-run = { workspace = true }
+tessera-run-rank = { workspace = true }
 tessera-testkit = { workspace = true }
 
 [dev-dependencies]

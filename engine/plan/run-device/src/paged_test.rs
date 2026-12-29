@@ -11,7 +11,8 @@ use tessera_lower::{KernelRef, Plan, Slot, Step, form::named};
 use tessera_mem::{Buffer, DType};
 use tessera_run::grid::{Grid, Item, KeptDesc, Layout};
 use tessera_run::testing::all_reduce;
-use tessera_run::{Error, Rank, Run, SampleRow, held::Held};
+use tessera_run::{Error, Run, SampleRow, held::Held};
+use tessera_run_rank::Rank;
 use tessera_steps::paging::{Dense, Forecast, HEAD, TABLE, Unknown};
 
 fn with_st<T>(d: &TinyDevice, f: impl FnOnce(&MockState) -> T) -> T {
