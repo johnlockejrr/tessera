@@ -263,3 +263,22 @@ fn key_share_align() {
     assert_ne!(one, with_align(&[("w", [16, 64])]));
     assert_ne!(one, with_align(&[("x", [16, 128])]));
 }
+
+#[test]
+fn solo_pool_grow() {
+    let g = stepper::<Norm, Swiglu>(&Config::toy(1, 256));
+    for (flags, want) in [(&["kv:grow_percent=150"][..], 6), (&[][..], 8)] {
+        let r = Recipe {
+            kept: &tessera_lower::kept::PAGED16,
+            kept_rows: Some(256),
+            ..knob_recipe(flags)
+        };
+        let mut e = Engine::open(g.clone(), 256, &r, &host_settings()).unwrap();
+        let page = e.lanes.as_ref().unwrap().page;
+        (e.min_pool_pages, e.max_pool_pages) = (4, 16);
+        assert_eq!(e.sync_kv_pool(4).unwrap(), 4);
+        e.grow_solo_pool(&[crate::testing::row(0, 1, (4 * page) as u32)])
+            .unwrap();
+        assert_eq!(e.lanes.as_ref().unwrap().pages(), want);
+    }
+}
