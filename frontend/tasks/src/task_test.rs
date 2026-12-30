@@ -27,9 +27,29 @@ fn flags_and_words() {
     assert_eq!(got.load_flags(), ["--clip", "c"]);
     assert!(Image::parse(&args(&["--n", "x", "a"]), &clip).is_err());
     assert!(Image::parse(&args(&["--bad", "1", "a"]), &clip).is_err());
-    let usage =
-        "image [--n <k>] [--seed <s>] [--image-size <px>] [--clip <dir>] [-o <path>] [prompt...]";
+    let usage = "image [--n <k>] [--seed <s>] [--image-size <px>] [--clip <dir>] [--ref <path[:strength]>] [--noise-strength <f>] [--schedule-trunc <f>] [-o <path>] [prompt...]";
     assert_eq!(Image::usage("[--clip <dir>]"), usage);
+    let edit = Image::parse(
+        &args(&[
+            "--ref",
+            "a.png:0.5",
+            "--ref",
+            "b.png",
+            "--noise-strength",
+            "0.7",
+            "--schedule-trunc",
+            "0.8",
+            "edit",
+        ]),
+        &clip,
+    )
+    .ok()
+    .unwrap();
+    assert_eq!(edit.refs, ["a.png:0.5", "b.png"]);
+    assert_eq!(
+        (edit.noise_strength, edit.schedule_trunc),
+        (Some(0.7), Some(0.8))
+    );
     assert!(
         Image::parse(&args(&["--help"]), &clip)
             .err()
