@@ -515,15 +515,13 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         }
         let drop_saves = self.base.held.scratch_reclaimable(plan);
         let scratch_held = self.base.held.scratch_bytes();
-        let pre_after = if self.tap_stage.alloc_bytes() > 0 {
-            self.base
-                .held
-                .total()
-                .saturating_sub(scratch_held)
-                .max(expanded - drop_saves)
+        let d = expanded - drop_saves;
+        let b = self.base.held.total().saturating_sub(scratch_held);
+        let pre_after = d.max(if self.tap_stage.alloc_bytes() > 0 {
+            b
         } else {
-            expanded - drop_saves
-        };
+            0
+        });
         let fixed_now = stage(self) + self.tap_stage.alloc_bytes();
         if self.stash.alloc_bytes() > 0
             && !plan.zoned()

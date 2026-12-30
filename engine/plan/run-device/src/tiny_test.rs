@@ -432,17 +432,6 @@ impl Device for TinyDevice {
         s.events.push(format!("alloc:{ptr:#x}"));
         Ok(ptr)
     }
-    fn pin(&self, size: usize) -> Result<(u64, u64), GpuError> {
-        let mut buf = vec![0u8; size.max(1)];
-        let ptr = buf.as_mut_ptr() as u64;
-        let mut s = self.state();
-        assert!(!s.grid_running, "pin while grid ran");
-        s.mem.insert(ptr, buf);
-        s.pinned.insert(ptr);
-        s.pins += 1;
-        s.peak_pins = s.peak_pins.max(s.pinned.len());
-        Ok((ptr, ptr))
-    }
     fn upload(&self, ptr: u64, bytes: &[u8]) -> Result<(), GpuError> {
         let mut s = self.state();
         assert!(!s.gated, "upload while gated");
@@ -456,16 +445,6 @@ impl Device for TinyDevice {
             return Ok(());
         }
         span_mut(&mut s.mem, ptr, bytes.len()).copy_from_slice(bytes);
-        Ok(())
-    }
-    fn download(&self, ptr: u64, bytes: &mut [u8]) -> Result<(), GpuError> {
-        let mut s = self.state();
-        assert!(!s.gated, "download while gated");
-        s.downloads += 1;
-        if s.use_stamps {
-            s.clock_us += 50.0;
-        }
-        bytes.copy_from_slice(span_ref(&s.mem, ptr, bytes.len()));
         Ok(())
     }
     fn copy_d2d(&self, dst: u64, src: u64, size: usize) -> Result<(), GpuError> {
@@ -505,6 +484,8 @@ impl Device for TinyDevice {
             stats(_k: &TinyKernel) -> Option<KernelStats> { let (regs, shared_bytes) = s.fixed_stats.map_or((32, 1024), |(r, sh, _)| (r, sh)); Some(KernelStats { regs, shared_bytes, local_bytes: 0, max_threads: 512 }) };
         }
         set(self, s) {
+            pin(size: usize) -> Result<(u64, u64), GpuError> { let mut buf = vec![0u8; size.max(1)]; let ptr = buf.as_mut_ptr() as u64; assert!(!s.grid_running, "pin while grid ran"); s.mem.insert(ptr, buf); s.pinned.insert(ptr); s.pins += 1; s.peak_pins = s.peak_pins.max(s.pinned.len()); Ok((ptr, ptr)) };
+            download(ptr: u64, bytes: &mut [u8]) -> Result<(), GpuError> { assert!(!s.gated, "download while gated"); s.downloads += 1; if s.use_stamps { s.clock_us += 50.0; } bytes.copy_from_slice(span_ref(&s.mem, ptr, bytes.len())); Ok(()) };
             resident(_k: &TinyKernel, threads: u32, shared: u32) -> Result<u32, GpuError> { s.attr_calls.push((threads, shared)); let d = (98_304 / 1024u32.saturating_add(shared).max(1)).clamp(1, 6); Ok(s.fixed_stats.map_or(d, |(_, _, cta)| cta)) };
             replay(graph: &TinyGraph) -> Result<(), GpuError> { if s.defer_replays { let l = s.lane; s.pending_replays.push((l, graph.1.clone())); } else { s.replay_ops(&graph.1); } Ok(()) };
             free(ptr: u64) -> () { assert!(!s.grid_running, "free while grid ran"); assert!(s.mem.remove(&ptr).is_some(), "double free {ptr:#x}"); s.frees += 1; s.events.push(format!("free:{ptr:#x}")); };
