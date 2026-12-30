@@ -1,7 +1,7 @@
 //! Rectangular FLUX.2 / FLUX.3 VAE transpose-equivariance and neighbour tests.
 
 use tessera_interp::{Tensor, run};
-use tessera_models_diffusion::vae::{Config, TAPS, TOKEN, neighbours, program};
+use tessera_models_diffusion::vae::{Config, STRIP_ELEMS, TAPS, TOKEN, neighbours, program};
 use tessera_testkit::{Noise, max_abs_diff, weights_with};
 
 fn flip_patch(src: &[f32], dst: &mut [f32]) {
@@ -58,14 +58,18 @@ fn rectangular_neighbours() {
 #[test]
 fn rectangular_transpose_equivariance() {
     let (h, w) = (2usize, 3usize);
-    let mk = |g| Config {
+    let mk = |g, strip_elems| Config {
         grid: g,
         widths: vec![32; 4],
         depth: 1,
         bn_eps: 1e-4,
         max_seqs: 1,
+        strip_elems,
     };
-    let (c1, c2) = (mk([h as u64, w as u64]), mk([w as u64, h as u64]));
+    let (c1, c2) = (
+        mk([h as u64, w as u64], STRIP_ELEMS),
+        mk([w as u64, h as u64], 32 * TAPS * 32),
+    );
     let (g1, g2) = (program(&c1), program(&c2));
     let w1 = weights_with(&g1, &mut Noise(77), |_| (0.0, 0.05));
     let w2: Vec<_> = g1
