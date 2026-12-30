@@ -441,13 +441,9 @@ fn ranked_dev_state_snaps() {
 
 #[test]
 fn rank_io_kv_pause() {
-    use crate::device::Runner;
-    use crate::device::io_stage::MIN_STAGE_BYTES;
-    use crate::device::replay_test::{kn_plan, lanes_ctx};
+    use crate::device::{io_stage::MIN_STAGE_BYTES, replay_test::kn_plan};
     use tessera_gpukit::device::Device;
-    use tessera_mem::DType;
     use tessera_run::{KvBulkOp, KvShiftOp, Sum};
-    use tessera_run_rank::SharedSum;
 
     let (_guard, ctx) = lanes_ctx();
     let n = MIN_STAGE_BYTES / 4;
