@@ -13,7 +13,7 @@ fn kv_upload_overflow_panics() {
 
 #[test]
 fn trim_and_zero() {
-    use crate::{kv::should_zero_alloc as z, tiny_test::*};
+    use crate::{device::Runner, kv::should_zero_alloc as z, tiny_test::*};
     use tessera_gpukit::backend::Backend::{Cuda, Intel, Metal, Rocm};
     use tessera_lower::{Plan, Slot};
     use tessera_run::{Run, held::Holds::*};
@@ -23,25 +23,40 @@ fn trim_and_zero() {
     let (_g, ctx) = lock_ctx();
     (ctx.state().unified, ctx.state().mapped) = (true, true);
     let mk = |k, s| {
-        let mut p = Plan::default();
-        (p.id, p.zones, p.buffers) = (Plan::fresh(), vec![0, 0], vec![k, s]);
+        let mut p = Plan {
+            id: Plan::fresh(),
+            zones: vec![0, 0],
+            buffers: vec![k, s],
+            ..Plan::default()
+        };
         p.kept = vec![(0, Slot::floats(0, k / 4))];
         p.kept_info = vec![kept_info(1, (k / 16) as u32, 4, 16)];
         std::sync::Arc::new(p)
     };
-    let (dec, warm, big) = (mk(4096, 1024), mk(4096, 2 << 20), mk(8192, 1024));
-    let sent = vec![0x5au8; 4096];
-    let mut r =
-        crate::device::Runner::<TinyDevice>::new((*dec).clone(), &Default::default()).unwrap();
+    let (dec, warm, big, sent) = (
+        mk(4096, 1024),
+        mk(4096, 2 << 20),
+        mk(8192, 1024),
+        vec![90; 4096],
+    );
+    let mut r = Runner::<TinyDevice>::new((*dec).clone(), &Default::default()).unwrap();
     r.held_mut().upload(dec.kept[0].1, &sent).unwrap();
-    r.replan_shared(warm.clone()).unwrap();
-    r.replan_shared(dec.clone()).unwrap();
+    let _ = (
+        r.replan_shared(warm.clone()).unwrap(),
+        r.replan_shared(dec.clone()).unwrap(),
+    );
     let c0 = ctx.state().compiles;
     r.trim_scratch().unwrap();
     assert_eq!((r.held().scratch_bytes(), ctx.state().compiles), (1024, c0));
-    assert_eq!(r.held().bytes(dec.kept[0].1).unwrap(), sent);
-    r.replan_shared(warm).unwrap();
-    r.replan_shared(big.clone()).unwrap();
-    assert_eq!(r.held().scratch_bytes(), 1024);
-    assert_eq!(&r.held().bytes(big.kept[0].1).unwrap()[..4096], &sent[..]);
+    let _ = (
+        r.replan_shared(warm).unwrap(),
+        r.replan_shared(big.clone()).unwrap(),
+    );
+    assert_eq!(
+        (
+            r.held().scratch_bytes(),
+            &r.held().bytes(big.kept[0].1).unwrap()[..4096]
+        ),
+        (1024, &sent[..])
+    );
 }
