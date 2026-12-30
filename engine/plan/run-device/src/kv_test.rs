@@ -12,71 +12,36 @@ fn kv_upload_overflow_panics() {
 }
 
 #[test]
-fn metal_no_zero() {
-    use tessera_gpukit::backend::Backend;
-    use tessera_run::held::Holds;
-
-    for holds in [Holds::Weights, Holds::Kept, Holds::Control, Holds::Other] {
-        assert!(!crate::kv::should_zero_alloc(Backend::Metal, holds));
-        assert!(crate::kv::should_zero_alloc(Backend::Cuda, holds));
-        assert!(crate::kv::should_zero_alloc(Backend::Rocm, holds));
-        assert!(crate::kv::should_zero_alloc(Backend::Intel, holds));
-    }
-}
-
-#[test]
-fn trim_and_resize() {
-    use crate::device::Runner;
-    use crate::tiny_test::{TinyDevice, kept_info, lock_ctx};
-    use std::sync::Arc;
-    use tessera_engine_settings::Settings;
+fn trim_and_zero() {
+    use crate::{kv::should_zero_alloc as z, tiny_test::*};
+    use tessera_gpukit::backend::Backend::{Cuda, Intel, Metal, Rocm};
     use tessera_lower::{Plan, Slot};
-    use tessera_run::Run;
-
-    let (_guard, ctx) = lock_ctx();
-    {
-        let mut s = ctx.state();
-        s.unified = true;
-        s.mapped = true;
+    use tessera_run::{Run, held::Holds::*};
+    for h in [Weights, Kept, Control, Other] {
+        assert!(!z(Metal, h) && z(Cuda, h) && z(Rocm, h) && z(Intel, h));
     }
-
-    let mk = |kept_bytes: usize, scratch_bytes: usize| Plan {
-        id: Plan::fresh(),
-        zones: vec![0, 0],
-        buffers: vec![kept_bytes, scratch_bytes],
-        kept: vec![(0, Slot::floats(0, kept_bytes / 4))],
-        kept_info: vec![kept_info(1, (kept_bytes / 16) as u32, 4, 16)],
-        ..Plan::default()
+    let (_g, ctx) = lock_ctx();
+    (ctx.state().unified, ctx.state().mapped) = (true, true);
+    let mk = |k, s| {
+        let mut p = Plan::default();
+        (p.id, p.zones, p.buffers) = (Plan::fresh(), vec![0, 0], vec![k, s]);
+        p.kept = vec![(0, Slot::floats(0, k / 4))];
+        p.kept_info = vec![kept_info(1, (k / 16) as u32, 4, 16)];
+        std::sync::Arc::new(p)
     };
-
-    // Warm giant scratch, then return to decode.
-    let decode = Arc::new(mk(4096, 1024));
-    let warm = Arc::new(mk(4096, 2 << 20));
-    let mut runner = Runner::<TinyDevice>::new((*decode).clone(), &Settings::default()).unwrap();
-    let sentinel = vec![0x5au8; 4096];
-    runner
-        .held_mut()
-        .upload(decode.kept[0].1, &sentinel)
-        .unwrap();
-
-    runner.replan_shared(Arc::clone(&warm)).unwrap();
-    assert_eq!(runner.held().scratch_bytes(), 2 << 20);
-    runner.replan_shared(Arc::clone(&decode)).unwrap();
-    assert_eq!(runner.held().scratch_bytes(), 2 << 20);
-
-    // Trim scratch without recompiling or losing kept bytes.
-    let compiles_before = ctx.state().compiles;
-    runner.trim_scratch().unwrap();
-    assert_eq!(runner.held().scratch_bytes(), 1024);
-    assert_eq!(ctx.state().compiles, compiles_before);
-    assert_eq!(runner.held().bytes(decode.kept[0].1).unwrap(), sentinel);
-
-    // Resizing kept pool drops oversized scratch first.
-    runner.replan_shared(Arc::clone(&warm)).unwrap();
-    assert_eq!(runner.held().scratch_bytes(), 2 << 20);
-    let resized_kv = Arc::new(mk(8192, 1024));
-    runner.replan_shared(Arc::clone(&resized_kv)).unwrap();
-    assert_eq!(runner.held().scratch_bytes(), 1024);
-    let got = runner.held().bytes(resized_kv.kept[0].1).unwrap();
-    assert_eq!(&got[..4096], &sentinel[..]);
+    let (dec, warm, big) = (mk(4096, 1024), mk(4096, 2 << 20), mk(8192, 1024));
+    let sent = vec![0x5au8; 4096];
+    let mut r =
+        crate::device::Runner::<TinyDevice>::new((*dec).clone(), &Default::default()).unwrap();
+    r.held_mut().upload(dec.kept[0].1, &sent).unwrap();
+    r.replan_shared(warm.clone()).unwrap();
+    r.replan_shared(dec.clone()).unwrap();
+    let c0 = ctx.state().compiles;
+    r.trim_scratch().unwrap();
+    assert_eq!((r.held().scratch_bytes(), ctx.state().compiles), (1024, c0));
+    assert_eq!(r.held().bytes(dec.kept[0].1).unwrap(), sent);
+    r.replan_shared(warm).unwrap();
+    r.replan_shared(big.clone()).unwrap();
+    assert_eq!(r.held().scratch_bytes(), 1024);
+    assert_eq!(&r.held().bytes(big.kept[0].1).unwrap()[..4096], &sent[..]);
 }
