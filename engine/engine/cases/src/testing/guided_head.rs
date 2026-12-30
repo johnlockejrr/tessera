@@ -549,10 +549,17 @@ pub fn gemma4_yoco_parity() {
             .map(|(x, y)| (x - y).abs())
             .fold(0.0f32, f32::max)
     };
-    let mut cfg = gemma4::small();
+    let tiny_g4 = || {
+        let mut c = gemma4::small();
+        (c.stack.hidden, c.stack.head_dim, c.stack.ffn) = (16, 8, 32);
+        (c.full_head_dim, c.full_turned, c.per_layer) = (16, 4, 8);
+        c
+    };
+    let mut cfg = tiny_g4();
     (cfg.stack.max_seqs, cfg.stack.max_context) = (2, 384);
     let g = gemma4::stepper::<Linear>(&cfg);
     let ws = weights(&g, &mut Noise(4401));
+    let bws = float_weights(&g, 4401);
     let rows_all: Vec<_> = (0..20u32)
         .map(|i| row(0, (i * 11 + 5) % cfg.stack.vocab as u32, i))
         .collect();
@@ -602,7 +609,7 @@ pub fn gemma4_yoco_parity() {
         let open_b = || {
             let mut e =
                 Engine::open_bounded(g.clone(), 384, &Recipe::default(), &settings, bcfg).unwrap();
-            e.load(&float_weights(&g, 4401)).unwrap();
+            e.load(&bws).unwrap();
             e
         };
         let (mut b_ref, mut b_early) = (open_b(), open_b());
@@ -629,10 +636,11 @@ pub fn gemma4_yoco_parity() {
     }
 
     // Hybrid SWA+Global bounded YOCO (`yoco_tail == 7`) passes 0-ULP.
-    let mut hyb = gemma4::small();
+    let mut hyb = tiny_g4();
     (hyb.stack.layers, hyb.first_shared, hyb.per_layer) = (6, 3, 0);
     (hyb.stack.max_seqs, hyb.stack.max_context) = (1, 384);
     let hg = gemma4::stepper::<Linear>(&hyb);
+    let hws = float_weights(&hg, 4409);
     let bcfg = BoundedKvConfig {
         mode: BoundedKvMode::Merge,
         sinks: 64,
@@ -645,7 +653,7 @@ pub fn gemma4_yoco_parity() {
     let open_h = || {
         let mut e =
             Engine::open_bounded(hg.clone(), 384, &Recipe::default(), &settings, bcfg).unwrap();
-        e.load(&float_weights(&hg, 4409)).unwrap();
+        e.load(&hws).unwrap();
         e
     };
     let (mut h_ref, mut h_early) = (open_h(), open_h());
