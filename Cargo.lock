@@ -1630,9 +1630,9 @@ checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
 name = "open-ax8860-tinyc"
-version = "0.1.2"
+version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bd8004ae695bc2b0110c709ece1b96e3fc907d2faea16506a165001acbbaf31d"
+checksum = "387b3d0bb49fb51b4b81717bf7c6c216eddc4161135a093889e55066a3b62de3"
 dependencies = [
  "flatbuffers",
 ]
@@ -2615,6 +2615,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "tessera-ax8860-linear"
+version = "0.1.0"
+dependencies = [
+ "open-ax8860-tinyc",
+ "tessera-ax8860",
+ "tessera-gpukit",
+ "tessera-graph",
+ "tessera-lower",
+ "tessera-testkit",
+]
+
+[[package]]
 name = "tessera-bundle"
 version = "0.1.0"
 dependencies = [
@@ -2917,6 +2929,7 @@ dependencies = [
  "tessera-interp",
  "tessera-linear",
  "tessera-lower",
+ "tessera-rule-cases",
  "tessera-run",
  "tessera-run-device",
  "tessera-testkit",
@@ -3055,6 +3068,7 @@ dependencies = [
 name = "tessera-cuda-ds41-route"
 version = "0.1.0"
 dependencies = [
+ "tessera-composites",
  "tessera-cuda-attention",
  "tessera-cuda-linear",
  "tessera-device",
@@ -3144,7 +3158,6 @@ dependencies = [
  "tessera-lower",
  "tessera-rule-cases",
  "tessera-run",
- "tessera-run-device",
  "tessera-testkit",
  "tessera-trace",
 ]
@@ -3334,6 +3347,7 @@ dependencies = [
  "tessera-composites",
  "tessera-device",
  "tessera-device-linear",
+ "tessera-gpukit",
  "tessera-graph",
  "tessera-interp",
  "tessera-kernels",
@@ -3532,9 +3546,11 @@ dependencies = [
  "tessera-lower",
  "tessera-mem",
  "tessera-rule-cases",
+ "tessera-rules",
  "tessera-run",
  "tessera-run-device",
  "tessera-testkit",
+ "tessera-trace",
 ]
 
 [[package]]
@@ -3805,6 +3821,7 @@ dependencies = [
  "objc2",
  "objc2-foundation",
  "objc2-metal",
+ "open-ax8860-tinyc",
  "serde_json",
  "tessera-dl",
  "tessera-platform",
@@ -3870,6 +3887,7 @@ dependencies = [
  "serde_json",
  "tessera-bundle",
  "tessera-checkpoint",
+ "tessera-cuda-rocm-bf16",
  "tessera-engine-settings",
  "tessera-gpukit",
  "tessera-graph",
@@ -4470,7 +4488,6 @@ dependencies = [
  "tessera-frontend-registry",
  "tessera-frontend-settings",
  "tessera-testkit",
- "tessera-tokenize",
 ]
 
 [[package]]
@@ -4734,6 +4751,7 @@ dependencies = [
  "tessera-kernel-registry",
  "tessera-kernels",
  "tessera-lower",
+ "tessera-rule-cases",
  "tessera-run",
  "tessera-run-device",
  "tessera-testkit",
@@ -4836,6 +4854,7 @@ name = "tessera-rules"
 version = "0.1.0"
 dependencies = [
  "tessera-attention",
+ "tessera-ax8860-linear",
  "tessera-cpu",
  "tessera-cuda-attention",
  "tessera-cuda-conv",
