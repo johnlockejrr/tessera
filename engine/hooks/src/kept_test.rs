@@ -4,7 +4,11 @@ use crate::lanes::Lanes;
 use crate::slot_snaps_test::keep_tail;
 use tessera_kv::Move;
 fn row(slot: u32, pos: u32) -> Row {
-    crate::ple_test::row(slot, pos, pos)
+    Row {
+        slot,
+        token: pos,
+        position: pos,
+    }
 }
 fn rows(slot: u32, at: std::ops::Range<u32>) -> Vec<Row> {
     at.map(|p| row(slot, p)).collect()
@@ -320,12 +324,47 @@ fn dynamic_kv_backends() {
     attic.attic = Some(Attic::dispram("/tmp/a.sock".into()));
     st.weight_streaming = true;
     check("cuda", &attic, true, fb);
+    check("metal", &attic, true, db);
     check("cuda", &st, false, fb);
     check("cuda", &st, true, db);
     let _full = tessera_run::sizer::sizing();
     check("cuda", &s, true, fb);
     let _boot = tessera_run::sizer::sizing().starting_pool();
     check("cuda", &s, true, db);
+}
+
+#[test]
+fn kv_bounds_align() {
+    use crate::lanes::{INITIAL_DYNAMIC_KV_ROWS as INIT, dynamic_kv_bounds};
+    use tessera_lower::kept::{Layout, PAGED16};
+    use tessera_lower::{Device, Knob, Recipe, register_knob};
+    register_knob(Knob {
+        kernel: "kv",
+        name: "initial_rows",
+        least: 1_024,
+        most: usize::MAX as u64,
+        default: Some(INIT as u64),
+        legacy_env: None,
+        names: &[],
+    });
+    let (p, s) = (PAGED16.page().unwrap(), Default::default());
+    let (ip, k) = (INIT / p, Some("kv:initial_rows=1025"));
+    for (be, alloc, rows, flag, slots, want) in [
+        ("metal", None, INIT, None, 2, (None, ip, ip)),
+        ("metal", None, INIT * 2, None, 4, (Some(INIT), ip, ip * 2)),
+        ("metal", None, 65 * p, k, 2, (None, 65, 65)),
+        ("metal", None, 128 * p, k, 4, (Some(65 * p), 65, 128)),
+        ("cuda", None, INIT * 2, None, 4, (Some(INIT), ip, ip * 2)),
+        ("cuda", Some(p + 1), p * 2, None, 2, (Some(p * 2), 2, 2)),
+    ] {
+        let (mut d, mut r) = (Device::default(), Recipe::default());
+        (d.platform.backend, d.kept_alloc_rows) = (be.into(), alloc);
+        (r.kept, r.kept_rows) = (&PAGED16, Some(rows));
+        if let Some(f) = flag {
+            r.shape.parse(f).unwrap();
+        }
+        assert_eq!(dynamic_kv_bounds(&r, slots, p, &d, &s), want);
+    }
 }
 
 #[test]

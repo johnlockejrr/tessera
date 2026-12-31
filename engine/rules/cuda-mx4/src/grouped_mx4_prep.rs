@@ -101,8 +101,8 @@ pub(crate) fn use_dmix_bn256_raw(on: usize, n: usize, tile_m: usize) -> bool {
         && ((n >= 2048 && tile_m == TILE) || (on >= 2 && matches!(tile_m, 64 | 128)))
 }
 const WIDE_MIN_X_ROWS: usize = 256;
-const SMEM_WIDE_M64_N256: usize = 66_368;
-const SMEM_WIDE_M128_N256: usize = 83_520;
+const SMEM_WIDE_M64_N256: usize = 74_560;
+const SMEM_WIDE_M128_N256: usize = 91_712;
 const SMEM_WIDE_M64_N384: usize = 90_944;
 pub(crate) const TILE: usize = 128;
 pub(crate) const BM_SMALL: usize = 64;
@@ -876,7 +876,7 @@ pub(crate) fn match_clamped_relu2_pick(tree: &Tree, at: T, n_align: usize) -> Op
         return None;
     }
     let &src = rnode.args.first()?;
-    let (mat, clamp_bits) = match tessera_lower::sites::Coded::softcap(tree, src) {
+    let (mat, clamp_bits) = match tessera_sites::Coded::softcap(tree, src) {
         Some((x, cap)) => {
             let tanh = tree.node(src).args[0];
             let scale = tree.node(tanh).args[0];
@@ -890,7 +890,7 @@ pub(crate) fn match_clamped_relu2_pick(tree: &Tree, at: T, n_align: usize) -> Op
     if tree.root(mat) || !plain_float(tree.node(mat).form) {
         return None;
     }
-    let pick = match_mx4_pick(tree, mat, n_align, Some(MAX_EXPERTS))?;
+    let pick = match_mx4_pick_any(tree, mat, n_align, Some(MAX_EXPERTS))?;
     let up_bf16 = tree.node(mat).form.name() == "bf16";
     let inner_bf16 = node.form.name() == "bf16";
     let flags = u32::from(up_bf16) | (u32::from(inner_bf16) << 1);

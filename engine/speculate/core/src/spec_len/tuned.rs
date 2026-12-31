@@ -41,6 +41,12 @@ impl SpecLen {
                 out.allow_zero = true;
                 out = out.with_fine_levels();
             }
+            4 => {
+                out.length = ADAPTIVE;
+                out.conf_prior = true;
+                out.allow_zero = false;
+                out = out.with_fine_levels();
+            }
             _ => {
                 if out.max_k != self.max_k {
                     let filtered: Vec<usize> = self
@@ -93,6 +99,8 @@ const LIVE_SPEC: &[&str] = &[
     "suffix_min",
     "suffix_max",
     "suffix_bypass",
+    "suffix_self_gap",
+    "suffix_prog",
     "prefill_slices",
     "gumbel_coupled",
     "exact_sampled",

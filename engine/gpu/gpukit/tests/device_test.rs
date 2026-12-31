@@ -103,7 +103,7 @@ fn pinned_capture_scope() {
     capture_scope("metal", &metal, &metal.0, false);
 }
 
-/// Live GPU lower platform agrees with its preset.
+/// The picked GPU opens and agrees with its preset.
 #[test]
 fn live_preset_agrees() {
     struct Check;
@@ -111,10 +111,7 @@ fn live_preset_agrees() {
         type Out = ();
 
         fn on<D: Device + tessera_gpukit::launch::Launch<Kernel = <D as Device>::Kernel>>(self) {
-            let Ok(ctx) = D::open() else {
-                return;
-            };
-            let live = ctx.platform().lower();
+            let live = D::open().expect("the picked GPU opens").platform().lower();
             let Some(preset) = Platform::preset(&live.backend, &live.arch) else {
                 return;
             };
@@ -357,4 +354,36 @@ fn fence_lane_split() {
         f.clear();
         assert!(!f.is_poisoned() && f.check_access(&d).is_ok());
     }
+}
+
+/// Metal weight buffers zero and transfer cleanly.
+#[test]
+#[cfg(target_os = "macos")]
+fn metal_weight_round_trip() -> Result<(), Error> {
+    let Ok(ctx) = tessera_gpukit::metal::Context::new() else {
+        return Ok(());
+    };
+    let (a, b) = (
+        DeviceBuffer::weight(&ctx, 64)?,
+        DeviceBuffer::weight(&ctx, 64)?,
+    );
+    let (payload, mut out, mut copied) = (
+        (0..64u8)
+            .map(|i| i.wrapping_mul(3).wrapping_add(1))
+            .collect::<Vec<_>>(),
+        [0u8; 64],
+        [0u8; 64],
+    );
+    a.zero()?;
+    b.zero()?;
+    a.write_bytes(&payload)?;
+    a.read_bytes(&mut out)?;
+    ctx.copy_d2d(b.device_ptr(), a.device_ptr(), 64)?;
+    b.read_bytes(&mut copied)?;
+    assert!(
+        out == payload.as_slice()
+            && copied == payload.as_slice()
+            && ctx.mapped(a.device_ptr(), 64).is_some()
+    );
+    Ok(())
 }

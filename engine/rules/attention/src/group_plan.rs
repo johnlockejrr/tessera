@@ -4,8 +4,7 @@ pub use crate::group_index::{pool_load, pool_source_of, score_load};
 pub use crate::indexer::{Sizes as IndexerSizes, find_site as find_indexer_site};
 use tessera_lower::kept::Layout;
 use tessera_lower::{
-    Arg, Draft, Extent, Keeping, Kernel, Launch, Load, Ops, Read, Shape, Step, T, ZoneKind, sites,
-    small,
+    Arg, Draft, Extent, Keeping, Kernel, Launch, Load, Ops, Read, Shape, Step, T, ZoneKind, small,
 };
 
 /// Score scratch floats that one batch of rows may fill.
@@ -27,6 +26,14 @@ pub(crate) fn pool_trip() -> Ops {
         width: 16.0,
         ..Ops::default()
     }
+}
+
+/// Whether one slot's `ratio` aligned kept rows sit together.
+pub fn rows_together(kept: &dyn Layout, ctx: usize, ratio: usize) -> bool {
+    let run = kept.run(ctx);
+    // A ring breaks only at multiples of `ctx`.
+    let ring = kept.name() == "ring" && ctx.is_multiple_of(ratio);
+    ratio <= 1 || run >= ctx || run.is_multiple_of(ratio) || ring
 }
 
 /// Pooling geometry: per-slot raw state into the group cache.
@@ -52,7 +59,7 @@ pub struct GroupPool {
 impl GroupPool {
     /// The pool for `site` over `context` kept rows.
     pub fn of(
-        site: &sites::GroupIndex,
+        site: &tessera_sites::GroupIndex,
         keeping: Keeping,
         context: usize,
         kept: &'static dyn Layout,
@@ -174,7 +181,7 @@ pub struct ScoreGrid {
 impl GroupPick {
     /// The pick for `pool`, `batch` rows and `tile_groups`.
     pub fn of(
-        site: &sites::GroupIndex,
+        site: &tessera_sites::GroupIndex,
         pool: &GroupPool,
         batch: usize,
         tile_groups: usize,
@@ -303,7 +310,7 @@ pub fn zone_shape(zone: ZoneKind, total: usize) -> Shape {
     }
 }
 
-fn pool_reads(s: &sites::GroupIndex, ([rk, gk], sl): ([u32; 2], T)) -> Vec<Read> {
+fn pool_reads(s: &tessera_sites::GroupIndex, ([rk, gk], sl): ([u32; 2], T)) -> Vec<Read> {
     let [_, _, kv, kg, ape, kn] = s.reads;
     [kv, kg, ape, kn, sl, s.positions]
         .into_iter()
@@ -314,7 +321,7 @@ fn pool_reads(s: &sites::GroupIndex, ([rk, gk], sl): ([u32; 2], T)) -> Vec<Read>
 
 /// The pool draft, then the pick draft reading its scratch.
 pub fn group_drafts(
-    s: &sites::GroupIndex,
+    s: &tessera_sites::GroupIndex,
     st @ ([_, gk], sl): ([u32; 2], T),
     pool: impl Kernel + 'static,
     pick: impl Kernel + 'static,
@@ -338,7 +345,7 @@ pub fn group_drafts(
 
 /// Tree-verify pool and pick drafts reading scratch and tree inputs.
 pub fn tree_drafts(
-    s: &sites::GroupIndex,
+    s: &tessera_sites::GroupIndex,
     st @ ([rk, gk], sl): ([u32; 2], T),
     [kv_pos, pa]: [T; 2],
     pool: impl Kernel + 'static,

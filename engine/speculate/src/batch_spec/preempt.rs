@@ -129,7 +129,7 @@ impl BatchMtp<'_> {
             PrefillPhase::Resumed(r) => &r.history,
             PrefillPhase::Fresh | PrefillPhase::SoloDual => &p.request.tokens,
         };
-        let end = pos.min(src.len());
+        let end = (pos + usize::from(self.exact())).min(src.len());
         self.retire_slot(slot, src[..end].to_vec(), valid.min(end));
     }
 
@@ -187,12 +187,49 @@ impl BatchMtp<'_> {
         Ok(true)
     }
 
+    /// Whether a queued prompt can take a slot now.
+    fn can_seat_waiting(&mut self) -> bool {
+        if self.draft.dual.is_some()
+            || self.has_paused()
+            || self.active.iter().any(|s| s.seq.cancelled)
+        {
+            return false;
+        }
+        let slots = self.core.target.slots().min(self.draft.drafter.slots());
+        if self.active.len() + self.prefilling.len() >= slots {
+            return false;
+        }
+        let Some((req, _)) = self.core.waiting.front() else {
+            return false;
+        };
+        let Some(kept) = self.core.kept.as_ref() else {
+            return true;
+        };
+        if self.core.target.lanes().is_none() {
+            return true;
+        }
+        let len = self
+            .core
+            .target
+            .bounded_c_max()
+            .map_or(req.tokens.len(), |c| req.tokens.len().min(c));
+        let pool = kept.totals().pool;
+        if self.core.admit.admit(admit::Ask::of(pool, true, len)) {
+            return true;
+        }
+        let max = crate::batch_dual::dual_max_pool_pages(&self.core, self.draft.drafter);
+        let headroom = self.core.headroom;
+        kept.admit_grow_pages(len, len, headroom)
+            .and_then(|need| kept.grow_target(need, max, self.core.pool[0]))
+            .is_some()
+    }
+
     /// Advances a suspended sliced prefill chunk by one slice.
     pub(super) fn resume_slice(&mut self, mut seq: PrefillSeq) -> Result<(), Error> {
+        let done = self.active.is_empty() || (self.core.pack && self.can_seat_waiting());
         let PrefillPhase::Sliced(sp) = &mut seq.d.phase else {
             panic!("prefill is not sliced");
         };
-        let done = self.active.is_empty();
         match self
             .core
             .target
@@ -216,6 +253,61 @@ impl BatchMtp<'_> {
         }
         self.prefilling.push_front(seq);
         Ok(())
+    }
+
+    pub(super) fn finish_dual_chunk(
+        &mut self,
+        seq: &mut PrefillSeq,
+        pos0: usize,
+        len: usize,
+        taps: TapsBuf,
+        (d_w, m_w): (usize, usize),
+    ) -> Result<(), Error> {
+        use tessera_speculate_core::follow::sync_adopt;
+        let (n, end) = (seq.request.tokens.len(), pos0 + len);
+        let shifted = &seq.request.tokens[pos0 + 1..end + 1];
+        let pre = &mut seq.d;
+        if matches!(pre.phase, PrefillPhase::SoloDual) && end > pre.drop_before {
+            let split = self.split_dual_taps(taps, len);
+            let (dt, mt) = sync_adopt(self.core.target, split)?;
+            if let Some(peer) = self.draft.dual.as_mut() {
+                if (n - pre.drop_before) + peer.block <= peer.dflash.context() {
+                    let skip = pre.drop_before.saturating_sub(pos0);
+                    let (d_end, d_pos) = (end - pre.drop_before, pos0 + skip - pre.drop_before);
+                    let d_slot = if peer.dflash.slots() > 1 { seq.slot } else { 0 };
+                    let ing = peer.dflash.ingest_prefill_taps_synced(
+                        self.core.target,
+                        d_slot,
+                        seq.request.tokens[end],
+                        d_end,
+                        d_pos,
+                        tessera_engine_hooks::TapsIn::Host(&dt[skip * d_w..]),
+                    );
+                    sync_adopt(self.core.target, ing)?;
+                    pre.d_ctx_pos = d_end;
+                }
+                peer.push_rows(&mut pre.d_buf, &dt, 0, len);
+            }
+            let ran = self.draft.drafter.run_taps(
+                self.core.target,
+                (seq.slot, pos0 as u32),
+                shifted,
+                tessera_engine_hooks::TapsIn::Host(&mt),
+                Wants::NONE,
+                true,
+            );
+            sync_adopt(self.core.target, ran)?;
+        } else {
+            let tail = self.prefill_tail(&mut pre.d_buf, &taps, len);
+            sync_adopt(self.core.target, tail)?;
+            let ran =
+                self.run_mtp_prefill_chunk(seq.slot, pos0 as u32, shifted, &taps, 0, (d_w, m_w));
+            sync_adopt(self.core.target, ran)?;
+        }
+        seq.d.mtp_valid = end;
+        seq.pos = end;
+        let saved = (self.draft.snaps).save(self.exact(), self.core.target, seq.slot, (end, n));
+        sync_adopt(self.core.target, saved)
     }
 
     pub(super) fn finish_chunk(
@@ -624,20 +716,36 @@ impl BatchMtp<'_> {
     ) -> Result<Option<ExactAdopt>, Error> {
         let (paged, exact) = (self.core.target.lanes().is_some(), self.exact());
         let busy = !self.active.is_empty() || !self.prefilling.is_empty();
-        if let Some(need) = self
+        let limit = usize::from(reuse_ok) * tokens.len().saturating_sub(1);
+        let drop = usize::from(reuse_ok);
+        let extra = self
+            .core
+            .kept
+            .as_mut()
+            .map_or(tokens.len(), |k| k.admit_need(tokens, limit, drop, ns));
+        let headroom = usize::from(paged && busy) * self.core.headroom;
+        if let Some(soft) = self
             .core
             .kept
             .as_ref()
-            .and_then(|k| k.grow_needed_for_admit(tokens.len()))
+            .and_then(|k| k.admit_grow_pages(tokens.len(), extra, headroom))
         {
-            self.grow_kv_pool(need, true)?;
+            let hard = self
+                .core
+                .kept
+                .as_ref()
+                .and_then(|k| k.admit_hard_grow(tokens.len()))
+                .unwrap_or(0);
+            if soft > hard {
+                self.grow_kv_pool(soft, true)?;
+            }
+            if hard > self.core.kept.as_ref().map_or(0, Kept::pool_pages) {
+                self.grow_kv_pool(hard, true)?;
+            }
         }
         let Some(kept) = &mut self.core.kept else {
             return Ok(self.core.free.pop().map(|slot| ExactAdopt::plain(slot, 0)));
         };
-        let limit = usize::from(reuse_ok) * tokens.len().saturating_sub(1);
-        let drop = usize::from(reuse_ok);
-        let extra = kept.admit_need(tokens, limit, drop, ns);
         if paged
             && !self
                 .core
@@ -779,6 +887,7 @@ impl BatchMtp<'_> {
             s.prompt_lp_sent = p.prompt_lp_sent;
             (s.d.guided, s.d.sampler, s.d.emitted, s.d.cancelled) =
                 (p.guided, p.sampler, p.emitted, p.cancelled);
+            self.note_arrival(s.slot);
             self.prefilling.push_back(s);
         }
         Ok(())

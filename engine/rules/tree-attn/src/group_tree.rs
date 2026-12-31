@@ -1,14 +1,13 @@
 //! Portable tree-verify compressed group DSA indexer rules.
 
 use tessera_attention::group_plan::{
-    GroupPool, pool_load, pool_source_of, score_load, tree_drafts, zone_shape,
+    GroupPool, pool_load, pool_source_of, rows_together, score_load, tree_drafts, zone_shape,
 };
 use tessera_lower::form::{F32_FORM, Load as Stored};
 use tessera_lower::kept;
 use tessera_lower::prelude::*;
 use tessera_lower::{
     Arg, Draft, Keeping, Kernel, KernelRef, Launch, Load, Shape, Source, Step, T, Tree, ZoneKind,
-    sites,
 };
 
 /// Max tree nodes (`u64` ancestor mask width).
@@ -477,7 +476,7 @@ fn tpick_load(k: &TreePickStep, _: usize) -> Option<Load> {
 
 /// Proposes portable tree-verify group indexer drafts for `at`.
 fn propose(zone: ZoneKind, tree: &Tree, at: T) -> Option<Vec<Draft>> {
-    let site: sites::GroupIndex = tree.site(at)?;
+    let site: tessera_sites::GroupIndex = tree.site(at)?;
     if site.cfg.layer_norm
         || site.cfg.rope_leading
         || site.cfg.include_complete_cur
@@ -493,6 +492,7 @@ fn propose(zone: ZoneKind, tree: &Tree, at: T) -> Option<Vec<Draft>> {
     }
     let ratio = site.cfg.ratio as usize;
     let (_, kept, context) = tree.kept_layout(gk)?;
+    rows_together(kept, context, ratio).then_some(())?;
     let g_form = tree.group_cache_form(site.reads[0]);
     if g_form.name() == F32_FORM.name() && context == 0 {
         return None;

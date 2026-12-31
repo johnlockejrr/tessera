@@ -1,11 +1,8 @@
 //! Engine glue for host PLE embedding stores.
 
 use crate::{PleConfig, PleStore, Row, ranks};
-pub(crate) use tessera_engine_hooks::ple::owned_slice;
-use tessera_engine_hooks::ple::{
-    f32_ne_bytes, ple_is_owned, scatter_head_shards, scatter_packed_shards,
-};
-use tessera_graph::{DType, Role};
+use tessera_engine_hooks::ple::{f32_ne_bytes, scatter_head_shards, scatter_packed_shards};
+use tessera_graph::{DType, Graph, NodeId, Op, Role, Stage};
 use tessera_mem::Tensor;
 
 tessera_lower::knob_table! {
@@ -16,6 +13,47 @@ tessera_lower::knob_table! {
     cache_rows = 0, knob 0..=usize::MAX as u64;
     // Total host PLE cache MiB override (0 keeps default).
     cache_mib = 0, knob 0..=usize::MAX as u64;
+}
+
+/// Whether every consumer of `entry`'s `port` slices it with `Stage::OwnRows`.
+fn ple_is_owned(graph: &Graph, entry: usize, port: usize) -> bool {
+    let want = Op::Input {
+        entry: entry as u32,
+        port: port as u32,
+    };
+    let Some(pos) = graph.nodes.iter().position(|n| n.op == want) else {
+        return false;
+    };
+    let id = NodeId(pos as u32);
+    let mut seen = false;
+    for n in &graph.nodes[pos + 1..] {
+        if !n.args.contains(&id) {
+            continue;
+        }
+        seen = true;
+        if !matches!(&n.op, Op::Row(r) if r.0.as_slice() == [Stage::OwnRows]) {
+            return false;
+        }
+    }
+    seen
+}
+
+/// Returns this rank's row range when `ple_feeds` are all owned.
+pub(crate) fn owned_slice(
+    dev: &tessera_lower::Device,
+    graph: &Graph,
+    entry: usize,
+    ple_feeds: &[usize],
+    filled: usize,
+) -> Option<(usize, usize)> {
+    (dev.ranks() > 1
+        && !ple_feeds.is_empty()
+        && ple_feeds.iter().all(|&p| ple_is_owned(graph, entry, p)))
+    .then(|| {
+        let (first, count) = dev.division().rows(filled, dev.rank as usize);
+        (first, first + count)
+    })
+    .filter(|&(lo, hi)| lo > 0 || hi < filled)
 }
 
 /// This rank's rows of an even `nf` split, if partial.
@@ -282,17 +320,28 @@ impl crate::Engine {
         }
     }
 
+    /// Zeroes skipped `Role::Visual` slots directly on device.
+    fn zero_vis_slots(&mut self, vis_zero: &[usize]) -> Result<(), crate::Error> {
+        for &idx in vis_zero {
+            let slot = self.runner.plan().inputs[idx];
+            if !self.runner.zero_slot(slot)? {
+                let z = Tensor::zeros(vec![slot.len], slot.form.dtype());
+                self.runner.write(slot, z.view())?;
+            }
+        }
+        Ok(())
+    }
+
     /// Feeds non-skipped entry inputs and syncs `Role::SlotBias`.
     fn feed_inputs(
         &mut self,
         feeds: &[Tensor],
-        ple_skip: &[usize],
-        bias_feeds: &[usize],
+        (ple_skip, bias_feeds, vis_zero): (&[usize], &[usize], &[usize]),
         prev_plan_id: u64,
     ) -> Result<(), crate::Error> {
-        if bias_feeds.is_empty() {
+        let views: Vec<_> = feeds.iter().map(Tensor::view).collect();
+        if bias_feeds.is_empty() && vis_zero.is_empty() {
             self.invalidate_bias_upload();
-            let views: Vec<_> = feeds.iter().map(Tensor::view).collect();
             if ple_skip.is_empty() {
                 self.runner.feed(&views)?;
             } else {
@@ -304,17 +353,25 @@ impl crate::Engine {
             }
             return Ok(());
         }
+        if bias_feeds.is_empty() {
+            self.invalidate_bias_upload();
+        }
         let res = (|| -> Result<(), crate::Error> {
-            if feeds.len() == self.runner.plan().inputs.len() {
+            if !bias_feeds.is_empty() && feeds.len() == self.runner.plan().inputs.len() {
                 self.check_bias_slots(bias_feeds)?;
             }
             let mut skip = vec![false; feeds.len()];
-            for &idx in ple_skip.iter().chain(bias_feeds) {
-                skip[idx] = true;
-            }
-            let views: Vec<_> = feeds.iter().map(Tensor::view).collect();
+            ple_skip
+                .iter()
+                .chain(bias_feeds)
+                .chain(vis_zero)
+                .for_each(|&i| skip[i] = true);
             self.runner.feed_skip(&views, &skip)?;
-            self.sync_slot_bias(prev_plan_id, bias_feeds)
+            self.zero_vis_slots(vis_zero)?;
+            if !bias_feeds.is_empty() {
+                self.sync_slot_bias(prev_plan_id, bias_feeds)?;
+            }
+            Ok(())
         })();
         if res.is_err() {
             self.invalidate_bias_upload();
@@ -349,11 +406,10 @@ impl crate::Engine {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     fn feed_packed_ple(
         &mut self,
-        ple_feeds: &[usize],
-        bias_feeds: &[usize],
+        (ple_feeds, bias_feeds, vis_zero): (&[usize], &[usize], &[usize]),
         prev_plan_id: u64,
         rows: &[crate::Row],
         filled: usize,
@@ -402,31 +458,26 @@ impl crate::Engine {
         };
         let dt = t0.elapsed();
         self.runner.note("engine: ple", dt.as_secs_f64());
-        self.feed_inputs(feeds, ple_feeds, bias_feeds, prev_plan_id)?;
+        self.feed_inputs(feeds, (ple_feeds, bias_feeds, vis_zero), prev_plan_id)?;
         let span = slice_own.map_or((0, filled), |(lo, hi)| (lo, hi - lo));
         self.upload_ple_slots(ple_feeds, filled, span, &raw)?;
         Ok(dt)
     }
 
     /// Completes `Role::Ple` feeds and uploads every entry input.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     pub(crate) fn feed_with_ple(
         &mut self,
-        ple_feeds: &[usize],
-        bias_feeds: &[usize],
-        prev_plan_id: u64,
-        rows: &[crate::Row],
-        filled: usize,
-        own: Option<(usize, usize)>,
-        inv: Option<&[u32]>,
+        (pf, bf, vz, prev): (&[usize], &[usize], &[usize], u64),
+        (rows, filled, own, inv): (&[crate::Row], usize, Option<(usize, usize)>, Option<&[u32]>),
         feeds: &mut [Tensor],
     ) -> Result<std::time::Duration, crate::Error> {
-        if ple_feeds.is_empty() {
-            self.feed_inputs(feeds, &[], bias_feeds, prev_plan_id)?;
+        if pf.is_empty() {
+            self.feed_inputs(feeds, (&[], bf, vz), prev)?;
             return Ok(std::time::Duration::ZERO);
         }
         if let Some(want) = self.ple.as_ref().and_then(PleStore::packed_form)
-            && ple_feeds.iter().all(|&i| {
+            && pf.iter().all(|&i| {
                 self.runner
                     .plan()
                     .inputs
@@ -434,20 +485,11 @@ impl crate::Engine {
                     .is_some_and(|s| s.form.name() == want)
             })
         {
-            return self.feed_packed_ple(
-                ple_feeds,
-                bias_feeds,
-                prev_plan_id,
-                rows,
-                filled,
-                own,
-                inv,
-                feeds,
-            );
+            return self.feed_packed_ple((pf, bf, vz), prev, rows, filled, own, inv, feeds);
         }
         let slice_own = own.filter(|&(lo, hi)| lo < hi && hi <= filled).filter(|_| {
             let ins = &self.runner.plan().inputs;
-            ple_feeds.iter().all(|&i| {
+            pf.iter().all(|&i| {
                 ins.get(i).is_some_and(|s| {
                     s.form.block() == 1
                         && s.form.dtype() == DType::F32
@@ -500,16 +542,16 @@ impl crate::Engine {
         let dt = t0.elapsed();
         self.runner.note("engine: ple", dt.as_secs_f64());
         if let Some((lo, hi)) = slice_own {
-            self.feed_inputs(feeds, ple_feeds, bias_feeds, prev_plan_id)?;
+            self.feed_inputs(feeds, (pf, bf, vz), prev)?;
             let raw = out.view().packed().map_err(tessera_run::Error::from)?;
-            self.upload_ple_slots(ple_feeds, filled, (lo, hi - lo), &raw)?;
+            self.upload_ple_slots(pf, filled, (lo, hi - lo), &raw)?;
             return Ok(dt);
         }
-        for &idx in &ple_feeds[1..] {
+        for &idx in &pf[1..] {
             feeds[idx] = out.clone();
         }
-        feeds[ple_feeds[0]] = out;
-        self.feed_inputs(feeds, &[], bias_feeds, prev_plan_id)?;
+        feeds[pf[0]] = out;
+        self.feed_inputs(feeds, (&[], bf, vz), prev)?;
         Ok(dt)
     }
 }

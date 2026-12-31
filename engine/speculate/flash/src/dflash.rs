@@ -2,7 +2,7 @@
 use crate::spec_len::{
     BatchSkip, CostModel, DraftAction, SkipEvent, SpecLen, SpecStats, StepTiming,
 };
-use crate::suffix::{DEFAULT_WIDE_CONF, SuffixState};
+use crate::suffix::DEFAULT_WIDE_CONF;
 use std::time::Instant;
 use tessera_engine_hooks::sample::Sampler;
 use tessera_engine_hooks::{
@@ -140,18 +140,17 @@ impl<'a> DFlashRound for Round<'a, DFlash<'a>> {
     /// Full-depth tail covering both logits and ingested drafter taps.
     fn yoco_tail_for(&self, s: &Prefill<DFlashPre>) -> usize {
         let tail = self.core.target.yoco_tail();
-        if tail == 0 || self.core.target.bounded_chunk_cap(s.slot).is_some() {
+        if tail == 0 {
             return 0;
         }
         if self.core.draft_off || s.request.max_tokens <= 1 {
             return tail;
         }
-        let tap_back = self.core.target.yoco_tap_back();
-        if tap_back == 0 {
+        let keep = s.request.tokens.len().saturating_sub(s.d.d_base);
+        if keep + self.draft.block > self.draft.draft_ctx {
             return tail;
         }
-        let keep = s.request.tokens.len().saturating_sub(s.d.d_base);
-        tail.max(keep.saturating_add(tap_back))
+        tail.max(keep.saturating_add(self.core.target.yoco_tap_back()))
     }
     /// Whether a prompt chunk ending at `end` feeds the drafter.
     fn ingests(&self, s: &Prefill<DFlashPre>, end: usize) -> bool {
@@ -248,7 +247,7 @@ impl<'a> DFlashRound for Round<'a, DFlash<'a>> {
             .core
             .suffix
             .when(act.guided.is_none() && act.request.min_tokens == 0);
-        act.suffix = SuffixState::new(suf_cfg, &act.history);
+        act.suffix = self.core.suffix_state(suf_cfg, &act.history);
         let mut rates = self.cfg.adaptive.new_slot();
         rates.scan(self.cfg.adaptive.tokens(), &[anchor]);
         let mut skip = BatchSkip::new(slot, tap_start - d_base, drafter.stage_cap());
@@ -641,32 +640,15 @@ impl<'a> RoundDraft<'a> for DFlash<'a> {
     fn taps_at(r: &Round<'a, Self>, s: &Prefill<DFlashPre>, end: usize) -> bool {
         end == s.request.tokens.len() || r.ingests(s, end)
     }
+    fn plain_fill(r: &Round<'a, Self>) -> bool {
+        r.draft.drafter.sliding_window().is_some()
+    }
     fn launch(
         r: &mut Round<'a, Self>,
         rows: &[Row],
         packed: &[Packed<DFlashPre>],
     ) -> Res<Option<Launched>> {
-        let need_taps = packed
-            .iter()
-            .any(|s| Self::taps_at(r, &s.seq, s.pos0 + s.len));
-        if !need_taps {
-            let tail = r.core.target.yoco_tail();
-            let early = tail > 0
-                && packed.iter().all(|s| {
-                    let end = s.pos0 + s.len;
-                    let need = r.yoco_tail_for(&s.seq);
-                    need > 0 && s.seq.request.tokens.len().saturating_sub(end) >= need
-                });
-            if early {
-                for s in packed {
-                    let floor = s.pos0 + s.len + tail.saturating_sub(1);
-                    let entry = &mut r.draft.slot_floor[s.seq.slot as usize];
-                    *entry = (*entry).max(floor);
-                }
-                r.core.target.fill_early_local(rows)?;
-            } else {
-                r.core.target.fill_local(rows)?;
-            }
+        if r.fill_if_no_taps(rows, packed, |d| &mut d.slot_floor)? {
             return Ok(None);
         }
         let (ids, taps) =

@@ -26,14 +26,12 @@ pub mod marks;
 mod place;
 #[cfg(test)]
 mod place_test;
-pub mod ple;
-#[cfg(test)]
-mod ple_test;
 pub mod rank_wire;
 #[cfg(test)]
 mod rank_wire_test;
 pub mod sample;
 pub use tessera_kv::steering;
+pub use tessera_ple as ple;
 #[cfg(test)]
 mod sample_test;
 mod slot_snaps;
@@ -64,7 +62,6 @@ pub use place::{
     Place, min_gather_elems, open_rank, own_shared, own_unshard_elems, resolve_activations,
     resolve_engine, stored_device,
 };
-pub use ple::{PleConfig, PleRowFormat, PleShard, PleStore, PleTable, TrellisScales};
 pub use sample::{PhaseState, Sampler, ThinkLimit, ThinkPhase, Thought, TokenSeq};
 pub use slot_snaps::{
     SlotSnaps, StateOp, check_launch_head, decode_head, decode_launch, decode_state_frame,
@@ -75,6 +72,7 @@ pub use taps::{
     Pick, TapsBuf, TapsIn, TapsSlice, VerifyOut, VerifyRows, copy_pad_rows, read_cols_at,
     read_dev_cols, read_tap_row, split_taps,
 };
+pub use tessera_ple::{PleConfig, PleRowFormat, PleShard, PleStore, PleTable, Row, TrellisScales};
 pub use visual::{VisualPrompt, VisualSpan, match_key};
 pub use yoco::yoco_tail_split;
 
@@ -456,14 +454,6 @@ impl Error {
     }
 }
 
-/// A token at a position, in a slot's sequence.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Row {
-    pub slot: u32,
-    pub token: u32,
-    pub position: u32,
-}
-
 /// Inputs a launch feeds before its picks.
 pub enum Head {
     /// The full entry. Per-pick mask words, or None for all.
@@ -728,6 +718,10 @@ pub trait Hooks {
     }
     /// Local prefill step appending kept state only.
     fn fill_local(&mut self, rows: &[Row]) -> Result<(), Error>;
+    /// Local prefill step pruning `Role::Taps` outputs.
+    fn fill_no_taps_local(&mut self, rows: &[Row]) -> Result<(), Error> {
+        self.fill_local(rows)
+    }
     /// Full-depth tail tokens required before `Wants::EARLY` is exact.
     fn yoco_tail(&self) -> usize {
         0

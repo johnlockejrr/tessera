@@ -1,14 +1,14 @@
 //! CUDA Tensor-Core compressed group DSA indexer rule.
 
 use tessera_attention::group_plan::{
-    GroupPick, GroupPool, ScoreGrid, auto_batch, auto_tiles, group_drafts,
+    GroupPick, GroupPool, ScoreGrid, auto_batch, auto_tiles, group_drafts, rows_together,
 };
 use tessera_cuda_attention::{MLA_COMMON_CUH, io_match, kept_stride, page_shift, plain_io};
 use tessera_device::{Backend, cuda_rule, needs};
 use tessera_graph::Order;
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{
-    Arg, ByBackend, Draft, Kernel, KernelRef, Launch, Load, Needs, Source, Step, T, Tree, sites,
+    Arg, ByBackend, Draft, Kernel, KernelRef, Launch, Load, Needs, Source, Step, T, Tree,
 };
 
 const KERNEL_GI: &str = include_str!("group_index.cu");
@@ -311,7 +311,11 @@ pub(super) struct GroupSetup {
 }
 
 /// Validates IO forms, tunes tiling, and builds pool/pick geometry.
-pub(super) fn group_setup(tree: &Tree, site: &sites::GroupIndex, gk: u32) -> Option<GroupSetup> {
+pub(super) fn group_setup(
+    tree: &Tree,
+    site: &tessera_sites::GroupIndex,
+    gk: u32,
+) -> Option<GroupSetup> {
     if site.rows.runtime() || site.pool_rows.runtime() {
         return None;
     }
@@ -327,6 +331,7 @@ pub(super) fn group_setup(tree: &Tree, site: &sites::GroupIndex, gk: u32) -> Opt
     if ratio == 0 || !site.dim.is_multiple_of(ratio) {
         return None;
     }
+    rows_together(kept, raw_ctx, ratio).then_some(())?;
     let max_groups = (site.context / ratio).max(1);
     let mut bf16_flags = 0u8;
     for (i, t) in site.reads.into_iter().enumerate() {
@@ -369,7 +374,7 @@ pub(super) fn group_setup(tree: &Tree, site: &sites::GroupIndex, gk: u32) -> Opt
 
 /// Lowers ragged `Op::GroupIndex` to Tensor-Core CUDA kernels.
 fn check_group_index(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
-    let site: sites::GroupIndex = tree.site(at)?;
+    let site: tessera_sites::GroupIndex = tree.site(at)?;
     if site.cfg.tree {
         return super::group_tree::check_tree(tree, &site);
     }

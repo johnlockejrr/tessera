@@ -9,6 +9,7 @@ use crate::http::{Body, Request, Response};
 use crate::responses::MemoryStore;
 use crate::{Fault, Model, Models, Slot, route};
 pub(crate) use chat::MockChat;
+pub use chat::config_chat;
 use detect::MockDetect;
 use embed::MockEmbed;
 pub use generator::MockGenerator;
@@ -93,7 +94,7 @@ pub fn exchange(
             })
             .collect(),
         Body::Stream { chunks, .. } => {
-            let bytes: Vec<u8> = chunks.into_iter().flatten().collect();
+            let bytes: Vec<u8> = chunks.into_iter().flat_map(Result::unwrap).collect();
             String::from_utf8_lossy(&bytes).into_owned()
         }
         Body::Upgrade { .. } => String::new(),

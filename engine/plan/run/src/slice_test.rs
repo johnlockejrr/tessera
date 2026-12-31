@@ -33,7 +33,8 @@ fn cpu_slice_parity() {
     let (plan, other) = (layered_plan(6, 16, 0.75), layered_plan(2, 16, -2.5));
     let inp = Tensor::f32(vec![16], (0..16).map(|i| (i as f32) * 0.25 + 1.0).collect());
     let alt = Tensor::f32(vec![16], (0..16).map(|i| -10.0 - i as f32).collect());
-    let (mut runner, mut st, inter) = slice_parity(&plan, &other, (&inp, &alt), 3);
+    let open = |p| lockstep(p, &host()).unwrap();
+    let (mut runner, mut st, inter) = slice_parity(open, &plan, &other, (&inp, &alt), 3);
     assert_eq!(inter, 2);
     assert!(next_slice(&mut *runner, &mut st, false).is_err());
 }
@@ -95,4 +96,26 @@ fn partial_alias_live() {
     assert_eq!(cuts[0].step, 2);
     // Upper half of buffer 1 stays live across cut.
     assert!(cuts[0].spans.contains(&(1, 16, 16)));
+}
+
+#[test]
+fn decode_launch_rejects_indirect() {
+    let launch = tessera_lower::Launch {
+        args: Vec::new(),
+        shape: tessera_lower::Shape::indirect(Slot::floats(0, 12), 0, 64),
+    };
+    let body = tessera_lower::ir::Body {
+        entry: "indirect".into(),
+        params: Vec::new(),
+        stmts: Vec::new(),
+        ret: None,
+        helpers: Vec::new(),
+        lanes: 0,
+    };
+    let Err(Error::Gpu(tessera_gpukit::Error::Gpu(msg))) =
+        crate::cpu::decode_launch(&launch, &body, |_| 0)
+    else {
+        panic!("expected indirect CPU launch error");
+    };
+    assert_eq!(msg, "indirect dispatch is not supported on CPU");
 }

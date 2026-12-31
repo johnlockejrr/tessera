@@ -177,6 +177,17 @@ pub(crate) fn matmul_picked(
     let ids = ids.indices()?;
     // A row outside this rank's table reads zeros.
     let row = |b: usize| ids[b].checked_sub(first).filter(|r| *r < rows);
+    // Each id of a row table picks one matrix row.
+    if table.shape.len() == 2 {
+        let mut ws = vec![0.0; ids.len() * size];
+        for (b, picked) in ws.chunks_mut(size.max(1)).enumerate() {
+            if let Some(r) = row(b) {
+                picked.copy_from_slice(&ts[r * size..(r + 1) * size]);
+            }
+        }
+        let matrix = shape[shape.len() - 2] * size;
+        return product(n, x, &shape, |b| ws.get(b * matrix..(b + 1) * matrix));
+    }
     product(n, x, &shape, |b| {
         row(b).map(|r| &ts[r * size..(r + 1) * size])
     })
@@ -573,8 +584,30 @@ pub(crate) fn stage(
                     continue;
                 }
                 let d = &operands[1].floats()?[slot * width..][..width];
+                let mode = params[2 * slot + 1];
+                if mode == 2.0 {
+                    let mut dot = 0.0f64;
+                    let mut y2 = 0.0f64;
+                    for (&v, &w) in row.iter().zip(d) {
+                        let vf = f64::from(v);
+                        dot += vf * f64::from(w);
+                        y2 += vf * vf;
+                    }
+                    let r2 = y2 - dot * dot;
+                    if y2 > 0.0 && r2 > 1e-12 * y2 {
+                        let theta = f64::from(eff) * (dot / y2.sqrt());
+                        let (sn, cs) = theta.sin_cos();
+                        let inv_r = 1.0 / r2.sqrt();
+                        let a = cs + (dot * inv_r) * sn;
+                        let b = -(y2 * inv_r) * sn;
+                        for (v, &w) in row.iter_mut().zip(d) {
+                            *v = (a * f64::from(*v) + b * f64::from(w)) as f32;
+                        }
+                    }
+                    continue;
+                }
                 let mut gain = f64::from(eff);
-                if params[2 * slot + 1] == 0.0 {
+                if mode == 0.0 {
                     let dot = row
                         .iter()
                         .zip(d)

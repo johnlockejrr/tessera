@@ -11,7 +11,7 @@ use std::time::Instant;
 use tessera_engine_settings::{Memory, Settings};
 use tessera_gpukit::backend::{Backend, OnGpu};
 use tessera_gpukit::device::{Device, DeviceBuffer, KernelAttrs, QueueFence, cached_context};
-use tessera_gpukit::launch::{KernelArgs, Launch, launch_1d, launch_grid};
+use tessera_gpukit::launch::{KernelArgs, Launch};
 use tessera_graph::DimName;
 use tessera_lower::{Dialect, Filed, Knobs, Launch as Call, Launching, Plan, Shape, Slot, Step};
 use tessera_mem::{Buffer, DType, Tensor, View};
@@ -151,26 +151,6 @@ pub(crate) struct Runner<D: Device> {
 /// Launches a closed gate holds, under any driver queue.
 const HELD: usize = 256;
 
-/// Launches `kernel` with a fixed shape.
-fn fire_shape<D: Device + Launch<Kernel = <D as Device>::Kernel>>(
-    ctx: &D,
-    kernel: &<D as Device>::Kernel,
-    shape: Shape,
-    shared: u32,
-    args: &mut KernelArgs,
-) -> Result<(), Error> {
-    match shape {
-        Shape::Line(count) => launch_1d(ctx, kernel, count, args)?,
-        Shape::Grid {
-            across,
-            down,
-            threads,
-        } => launch_grid(ctx, kernel, across, down, threads as u32, shared, args)?,
-        Shape::Runtime(_) => return Err(tessera_lower::Error::Unbound.into()),
-    }
-    Ok(())
-}
-
 impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
     pub fn new(plan: Plan, settings: &Settings) -> Result<Self, Error> {
         let ctx = cached_context::<D>()?;
@@ -282,7 +262,9 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         shared: u32,
         args: &mut KernelArgs,
     ) -> Result<(), Error> {
-        fire_shape(self.ctx, kernel, shape, shared, args)
+        build::fire_shape(self.ctx, kernel, shape, shared, args, |id| {
+            self.ptrs[id as usize]
+        })
     }
 
     /// Passes each argument by position, then enqueues.
@@ -531,7 +513,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             if steps == (0..self.base.plan.steps.len()) {
                 self.base.clear_launches();
             }
-            if let Some(t0) = cap_start {
+            if profiled && let Some(t0) = cap_start {
                 let d = format_args!(
                     "plan={} steps={}..{} bound={:?}",
                     key.0, steps.start, steps.end, key.1
@@ -697,6 +679,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
             marks(step: usize) -> Result<Option<Marks>, Error> { self.marks_impl(step) };
             write(slot: Slot, src: View) -> Result<(), Error> { self.write_staged(slot, src, None) };
             write_at(slot: Slot, offset: usize, bytes: &[u8]) -> Result<(), Error> { self.write_at_staged(slot, offset, bytes, None) };
+            zero_slot(slot: Slot) -> Result<bool, Error> { self.zero_slot_staged(slot, None) };
             launching(launching: Launching) -> () { self.launching = launching; self.drop_graphs(); };
             take_profile() -> Option<tessera_run::Profile> { let _ = self.flush_stamps(); self.base.profile.as_mut().map(std::mem::take) };
             copy_from(d: Slot, off: usize, src: u64, n: usize) -> Result<(), Error> { self.copy_from_impl(d, off, src, n, None) };
@@ -835,6 +818,10 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
         self.check_ready()?;
         let p = |s| self.buffer(s).device_ptr();
         crate::kv::upload_dev_state(self.ctx, &self.base.plan, slot, src, &self.snaps, p)
+    }
+
+    fn trim_scratch(&mut self) -> Result<(), Error> {
+        self.trim_scratch_impl()
     }
 
     fn check_memory_pressure(&mut self, p: usize, s: usize) -> Result<CacheTrim, Error> {

@@ -41,27 +41,40 @@ impl Engine {
         self.row_bucket_ctx().fine
     }
 
-    /// Max decode verify rows per slot warmed for sub-slot batches.
-    pub(crate) fn warm_per_slot(&self) -> usize {
+    /// Uncapped single-slot decode verify rows warmed for suffix flushes.
+    pub(crate) fn warm_solo_per_slot(&self) -> usize {
         let knob = self.knob_reader();
         let raw = if knob("spec", "suffix_min").unwrap_or(4) > 0 {
-            knob("spec", "suffix_max").unwrap_or(15).saturating_add(1)
+            knob("spec", "suffix_max")
+                .unwrap_or(15)
+                .max(15)
+                .saturating_add(1)
         } else {
             1
         };
-        let capped = match knob("warm", "per_slot_cap") {
-            Some(cap) => raw.min(cap.max(1)),
-            None => raw,
-        };
-        capped.min(self.context.max(16))
+        raw.min(self.context.max(16))
+    }
+
+    /// Max decode verify rows per slot warmed for sub-slot batches.
+    pub(crate) fn warm_per_slot(&self) -> usize {
+        let raw = self.warm_solo_per_slot();
+        self.knob_reader()("warm", "per_slot_cap").map_or(raw, |cap| raw.min(cap.max(1)))
     }
 
     /// Context checkpoints to warm for a `(rows, prefill, context)` bucket.
     pub(crate) fn warm_contexts(&self, rows: usize, prefill: bool, context: usize) -> Vec<usize> {
         let period = usize::from(self.recurrent) * self.zigzag_ratio;
+        let tail = self
+            .knob("kv", "exact_tail_split", 0)
+            .unwrap_or(EXACT_TAIL_SPLIT);
+        let stateful_tail =
+            prefill && self.stateful && tail > 0 && rows == self.launch_bucket(tail);
         let wide = (prefill && rows == self.chunk(self.prefill_chunk))
-            || (self.yoco_tail > 0 && rows == self.launch_bucket(self.yoco_tail));
-        let period_b = !prefill && period > 1 && rows == period;
+            || (self.yoco_tail > 0 && rows == self.launch_bucket(self.yoco_tail))
+            || stateful_tail;
+        let spec_cap = self.knob_reader()("warm", "per_slot_cap").unwrap_or(32);
+        let period_b = !prefill
+            && ((period > 1 && rows == period) || (self.taps.is_some() && rows <= spec_cap));
         let max = self.context;
         recipe::warm_contexts(rows, prefill, context, max, (wide, period_b))
     }
@@ -72,7 +85,12 @@ impl Engine {
         warms: impl IntoIterator<Item = (usize, bool, usize)>,
     ) -> Result<(), Error> {
         if let Some(steps) = self.runner.sync_cache_budget()? {
-            self.plans.set_max_steps(steps);
+            let floor = if self.runner.platform().integrated {
+                tessera_run::lowered_unified_floor()
+            } else {
+                0
+            };
+            self.plans.set_max_steps(steps.max(floor));
         }
         let _trim = tessera_run::TrimGuard;
         let mut jobs = Vec::new();
@@ -122,7 +140,7 @@ impl Engine {
                 let start = entries.len();
                 self.warm_specs(rows, prefill, ctx, &mut entries, &mut checks);
                 if prefill && rows > 1 {
-                    self.warm_multi_prefill(rows, ctx, self.wants_full(), &mut entries);
+                    self.warm_multi_prefill(rows, ctx, &mut entries);
                 }
                 buckets.push(start..entries.len());
             }
@@ -175,6 +193,11 @@ impl Engine {
             .collect()
     }
 
+    /// Reclaims oversized scratch buffers on unified memory after warming.
+    pub fn trim_scratch(&mut self) -> Result<(), Error> {
+        self.runner.trim_scratch().map_err(Error::from)
+    }
+
     /// Lowers and compiles plans for `rows` rows.
     pub fn warm(&mut self, rows: usize, prefill: bool) -> Result<(), Error> {
         let at = if prefill { rows } else { 1 };
@@ -209,13 +232,21 @@ impl Engine {
 
     /// Lowers and compiles plans for `rows` rows at `context`.
     pub fn warm_at(&mut self, rows: usize, prefill: bool, context: usize) -> Result<(), Error> {
+        if let Some(steps) = self.runner.sync_cache_budget()? {
+            let floor = if self.runner.platform().integrated {
+                tessera_run::lowered_unified_floor()
+            } else {
+                0
+            };
+            self.plans.set_max_steps(steps.max(floor));
+        }
         let _trim = tessera_run::TrimGuard;
         let res = (|| {
             let (mut entries, mut checks) = (Vec::new(), Vec::new());
             for ctx in self.warm_contexts(rows, prefill, context) {
                 self.warm_specs(rows, prefill, ctx, &mut entries, &mut checks);
                 if prefill && rows > 1 {
-                    self.warm_multi_prefill(rows, ctx, self.wants_full(), &mut entries);
+                    self.warm_multi_prefill(rows, ctx, &mut entries);
                 }
             }
             let results = self.lower_warm_entries(&entries);
@@ -244,12 +275,26 @@ impl Engine {
         res
     }
 
+    /// Collects headed and headless multi-slot prefill entries.
+    fn warm_multi_prefill(&self, rows: usize, context: usize, entries: &mut Vec<WarmEntry>) {
+        self.push_multi_prefill(rows, context, self.wants_full(), true, entries);
+        let fill = self.fill_wants();
+        self.push_multi_prefill(rows, context, fill, false, entries);
+        if self.taps.is_some() {
+            let taps = Wants::role(&self.graph, self.full, Role::Taps);
+            if taps != fill {
+                self.push_multi_prefill(rows, context, taps, false, entries);
+            }
+        }
+    }
+
     /// Collects multi-slot batched prefill entries for `(Segments, Picks)`.
-    fn warm_multi_prefill(
+    fn push_multi_prefill(
         &self,
         rows: usize,
         context: usize,
         wants: Wants,
+        headed: bool,
         entries: &mut Vec<WarmEntry>,
     ) {
         let fold = self.fold_cap();
@@ -263,8 +308,8 @@ impl Engine {
         let mut segs = 2usize;
         while segs <= max_segs {
             let (sample, seg_ends) = sample_segmented(rows, segs, self.context);
-            let (mut sizes, [filled, _]) =
-                launch_of(&sample, &seg_ends, self.slots, self.context, b);
+            let picks: &[u32] = if headed { &seg_ends } else { &[] };
+            let (mut sizes, [filled, _]) = launch_of(&sample, picks, self.slots, self.context, b);
             if let Some((_, c)) = sizes.iter_mut().find(|(d, _)| *d == Context) {
                 *c = (*c).max(ctx_bucket);
             }
@@ -282,9 +327,22 @@ impl Engine {
     #[cfg(test)]
     pub(crate) fn multi_prefill_dims(&self, rows: usize, context: usize) -> Vec<(usize, u64, u64)> {
         let mut entries = Vec::new();
-        self.warm_multi_prefill(rows, context, self.wants_full(), &mut entries);
+        self.push_multi_prefill(rows, context, self.wants_full(), true, &mut entries);
+        Self::entry_dims(&entries)
+    }
+
+    /// Collects headed and headless `(filled, segs, picks)` multi-slot prefill entries.
+    #[cfg(test)]
+    pub(crate) fn multi_prefill_all(&self, rows: usize, context: usize) -> Vec<(usize, u64, u64)> {
+        let mut entries = Vec::new();
+        self.warm_multi_prefill(rows, context, &mut entries);
+        Self::entry_dims(&entries)
+    }
+
+    #[cfg(test)]
+    fn entry_dims(entries: &[WarmEntry]) -> Vec<(usize, u64, u64)> {
         entries
-            .into_iter()
+            .iter()
             .map(|e| {
                 let dim = |d| {
                     e.sizes

@@ -1,6 +1,6 @@
 //! Step timing, deferred graph/buffer retirement, and staged reloads.
 
-use super::{Runner, device_buf, fire_shape};
+use super::{Runner, build::fire_shape, device_buf};
 use crate::tap_stage::is_alloc_oom;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -469,9 +469,6 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         // Drop graphs before freeing buffers their captures referenced.
         self.evicted.clear();
         self.retired.clear();
-        if self.ctx.platform().integrated {
-            tessera_gpukit::heap::trim_heap();
-        }
         Ok(())
     }
 
@@ -527,9 +524,12 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         match level {
             CacheTrim::None => CacheTrim::None,
             CacheTrim::Full => {
+                let (max_p, max_s) = tessera_run::lowered_trim_caps(true);
+                let plans_over = (max_p == 0 && plans_len > 1)
+                    || (max_p > 0 && (plans_len > max_p || plans_steps > max_s));
                 let any = self.graphs.len() > 1
                     || !self.plans.is_empty()
-                    || plans_len > 1
+                    || plans_over
                     || self.has_idle_kn();
                 if any {
                     CacheTrim::Full
@@ -538,6 +538,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
                 }
             }
             CacheTrim::Partial => {
+                let (max_p, max_s) = tessera_run::lowered_trim_caps(false);
                 let over = |n: usize, w: usize, mn, mw| n > 1 && (n > mn || w > mw);
                 let over_hot = over(
                     self.graphs.len(),
@@ -549,12 +550,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
                     self.plans.total_weight(),
                     PRESSURE_KEEP_PLANS,
                     PRESSURE_KEEP_STEPS,
-                ) || over(
-                    plans_len,
-                    plans_steps,
-                    PRESSURE_KEEP_PLANS,
-                    PRESSURE_KEEP_STEPS,
-                );
+                ) || over(plans_len, plans_steps, max_p, max_s);
                 if over_hot {
                     CacheTrim::Partial
                 } else {
@@ -596,7 +592,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             self.evicted.extend(s.ranges.into_values());
         }
         if !self.evicted.is_empty() || !self.retired.is_empty() {
-            return self.retire(sum, false).inspect_err(|_| self.dirty = true);
+            self.retire(sum, false).inspect_err(|_| self.dirty = true)?;
         }
         if !gone.is_empty() {
             tessera_gpukit::heap::trim_heap();
@@ -615,9 +611,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             tessera_run::CacheTrim::Partial => self.trim_caches_partial(sum),
             tessera_run::CacheTrim::Full => {
                 let mut sum = sum;
-                if let Some(grid) = sum.as_deref_mut() {
-                    grid.pause()?;
-                }
+                crate::pause_grid(&mut sum)?;
                 self.clear_graphs()?;
                 if let Some(grid) = sum.as_deref_mut() {
                     grid.reclaim_scratch()?;
@@ -640,16 +634,14 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
     /// Syncs and evicts non-rebindable graphs before kept buffer replacement.
     pub(super) fn retire_kept(
         &mut self,
-        sum: Option<&mut (dyn Sum + 'static)>,
+        mut sum: crate::Grid<'_>,
         evict: &HashSet<u64>,
         movable: &[(u64, u64)],
     ) -> Result<(), Error> {
         if evict.is_empty() && movable.is_empty() {
             return Ok(());
         }
-        if let Some(g) = sum {
-            g.pause()?;
-        }
+        crate::pause_grid(&mut sum)?;
         if !evict.is_empty() {
             self.evict_dead(evict);
         }
@@ -842,10 +834,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
     }
 
     /// Recompiles changed override files after pausing any running grid.
-    pub(super) fn reload_with(
-        &mut self,
-        sum: Option<&mut (dyn Sum + 'static)>,
-    ) -> Result<Vec<Reload>, Error> {
+    pub(super) fn reload_with(&mut self, mut sum: crate::Grid<'_>) -> Result<Vec<Reload>, Error> {
         if !self.overrides.as_mut().is_some_and(|f| f.stale()) {
             return Ok(Vec::new());
         }
@@ -862,9 +851,8 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         if pending
             .iter()
             .any(|p| matches!(p, Pending::Revert { .. } | Pending::Compile { .. }))
-            && let Some(grid) = sum
         {
-            grid.pause()?;
+            crate::pause_grid(&mut sum)?;
         }
         let ctx = self.ctx;
         let (mut ready, mut changed) = (Vec::with_capacity(pending.len()), false);
@@ -979,14 +967,11 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         let shared = self.base.plan.steps[step].kernel.needs().dynamic_shared as u32;
         for (launch, a) in launches.iter().zip(&mut args) {
             let (shape, sh) = overrides::apply_launch(launch.shape, shared, over.as_ref());
-            let (mk, lg, src) = (
-                &mut self.marked,
-                &mut self.ledger,
-                (entry.as_str(), text.as_str(), flags.as_slice()),
-            );
+            let (mk, lg, ptrs) = (&mut self.marked, &mut self.ledger, &self.ptrs);
+            let src = (entry.as_str(), text.as_str(), flags.as_slice());
             let one = marks::step_marks(ctx, mk, lg, src, |k| {
                 ctx.programmatic(false);
-                fire_shape(ctx, k, shape, sh, a)
+                fire_shape(ctx, k, shape, sh, a, |id| ptrs[id as usize])
             })
             .inspect_err(|_| self.invalidate_pager())?;
             let Some(one) = one else {

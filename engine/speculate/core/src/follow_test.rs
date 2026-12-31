@@ -87,11 +87,14 @@ fn grow_and_request_codec() {
             min_len: 5,
             max_k: 12,
             bypass_min: 7,
+            ..SuffixCfg::default()
         },
         gumbel: false,
         residual: false,
         draft_temp_cap_milli: 0,
         draft_off: false,
+        pack: true,
+        prefill_order: 0,
         headroom: 512,
         chain_cfg: [1, 50, 0],
         chain_max_batch: 0,
@@ -122,6 +125,8 @@ fn grow_and_request_codec() {
     rt(off);
     rt(Policy {
         prefill_rows: 32,
+        pack: false,
+        prefill_order: 2,
         ..off
     });
 }
@@ -151,6 +156,8 @@ fn round_wire_codec() {
         residual: false,
         draft_temp_cap_milli: 0,
         draft_off: false,
+        pack: true,
+        prefill_order: 0,
         headroom: 64,
         chain_cfg: [1, 50, 0],
         chain_max_batch: 0,

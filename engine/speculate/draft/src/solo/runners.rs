@@ -5,6 +5,7 @@ use crate::dual_state::{DualState, DualStep};
 use crate::{
     Drafter, MtpDrafter, PagedPool, SoloPool, draft_mtp, split_tail_prefill, warm_solo_ple,
 };
+use std::sync::Arc;
 use std::time::Instant;
 use tessera_engine_hooks::{
     Error, Event, GumbelKey, Hooks, TapsBuf, TapsIn, pad_cut, prefill_len, split_len, split_taps,
@@ -18,7 +19,7 @@ use tessera_speculate_core::follow::{
 };
 use tessera_speculate_core::is_lead;
 use tessera_speculate_core::spec_len::{DFlashTiming, SpecLen, SpecStats};
-use tessera_speculate_core::suffix::{MtpPolicy, SuffixCfg, SuffixState};
+use tessera_speculate_core::suffix::{MtpPolicy, ProgVocab, SuffixCfg, SuffixState};
 
 /// Runs one solo MTP request over `target` and `drafter`.
 pub fn run_mtp_req(
@@ -44,6 +45,7 @@ pub fn run_mtp_req(
         depth,
         spec: Some(policy.spec),
         scfg,
+        prog_vocab: policy.prog_vocab,
         draft_off: policy.draft_off,
         timing,
         target_cold: target.runner().cold_events(),
@@ -62,6 +64,7 @@ struct MtpSolo<'a> {
     max_ctx: usize,
     spec: Option<SpecLen>,
     scfg: SuffixCfg,
+    prog_vocab: Option<Arc<ProgVocab>>,
     draft_off: bool,
     timing: DFlashTiming,
     target_cold: u64,
@@ -199,6 +202,22 @@ struct MtpState {
 impl SoloDraft for MtpSolo<'_> {
     type State = MtpState;
 
+    fn needs_chunk_taps(&self, _pos: usize, _len: usize, prompt_len: usize) -> bool {
+        !self.draft_off && prompt_len <= self.max_ctx
+    }
+
+    fn yoco_tail(&self, target: &dyn Hooks, prompt_len: usize, need_taps: bool) -> usize {
+        let tail = target.yoco_tail();
+        if tail == 0 {
+            return 0;
+        }
+        if !need_taps || self.draft_off || prompt_len > self.max_ctx {
+            tail
+        } else {
+            0
+        }
+    }
+
     fn split_spec(
         &self,
         st: &MtpState,
@@ -237,7 +256,7 @@ impl SoloDraft for MtpSolo<'_> {
         let spec = self.spec.take().expect("init runs once per request");
         let mut hist = prompt.to_vec();
         hist.push(anchor);
-        let suffix = SuffixState::new(self.scfg, &hist);
+        let suffix = SuffixState::new(self.scfg, &hist).with_prog_vocab(self.prog_vocab.clone());
         let mut vocab = DraftVocabState::new(prompt, target.draft_vocab_cap());
         vocab.observe(&[anchor]);
         let can_init = !self.draft_off
@@ -386,6 +405,32 @@ impl DualSolo<'_> {
 
 impl SoloDraft for DualSolo<'_> {
     type State = DualState;
+
+    fn needs_chunk_taps(&self, pos: usize, len: usize, prompt_len: usize) -> bool {
+        if prompt_len <= self.m_max_ctx {
+            return true;
+        }
+        pos + len > self.drop_before
+            && prompt_len.saturating_sub(self.drop_before) + self.block <= self.d_ctx
+    }
+
+    fn yoco_tail(&self, target: &dyn Hooks, prompt_len: usize, need_taps: bool) -> usize {
+        let tail = target.yoco_tail();
+        if tail == 0 {
+            return 0;
+        }
+        if !need_taps {
+            return tail;
+        }
+        if prompt_len <= self.m_max_ctx {
+            return 0;
+        }
+        let keep = prompt_len.saturating_sub(self.drop_before);
+        if keep + self.block > self.d_ctx {
+            return tail;
+        }
+        tail.max(keep.saturating_add(target.yoco_tap_back()))
+    }
 
     fn set_max_ctx(&mut self, max_ctx: usize) {
         self.max_ctx = self.max_ctx.min(max_ctx);

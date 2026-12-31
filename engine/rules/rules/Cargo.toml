@@ -10,8 +10,13 @@ description = "Links every lowering rule crate"
 tessera-device = { workspace = true }
 tessera-graph = { workspace = true }
 tessera-lower = { workspace = true }
+tessera-sites = { workspace = true }
 tessera-attention = { workspace = true }
+tessera-ax8860-attention = { workspace = true }
+tessera-ax8860-delta = { workspace = true }
+tessera-ax8860-experts = { workspace = true }
 tessera-ax8860-linear = { workspace = true }
+tessera-ax8860-rows = { workspace = true }
 tessera-cpu = { workspace = true }
 tessera-cuda-attention = { workspace = true }
 tessera-cuda-conv = { workspace = true }
@@ -56,8 +61,10 @@ tessera-metal-ds41 = { workspace = true }
 tessera-metal-flash = { workspace = true }
 tessera-metal-kernels = { workspace = true }
 tessera-metal-linear = { workspace = true }
+tessera-metal-linear-tx = { workspace = true }
 tessera-metal-mhc = { workspace = true }
 tessera-metal-trellis = { workspace = true }
+tessera-metal-trellis-pg = { workspace = true }
 tessera-rocm-linear = { workspace = true }
 tessera-tree-attn = { workspace = true }
 tessera-tree-kda = { workspace = true }
@@ -68,6 +75,7 @@ tessera-graph-passes = { workspace = true }
 tessera-interp = { workspace = true }
 tessera-rule-cases = { workspace = true }
 tessera-run = { workspace = true }
+tessera-run-rank = { workspace = true }
 tessera-run-device = { workspace = true }
 tessera-testkit = { workspace = true }
 tessera-trace = { workspace = true }

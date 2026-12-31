@@ -6,16 +6,14 @@ use crate::draft_vocab::DraftVocabState;
 use crate::dual::DualState;
 use crate::spec_len::{CostModel, SpecLen, SpecStats};
 use crate::spec_loop::{FNV_SEED, span};
-use crate::suffix::{SuffixCfg, SuffixState};
-use std::collections::VecDeque;
+use crate::suffix::{ProgVocab, SuffixCfg, SuffixState};
+use std::{collections::VecDeque, sync::Arc};
 use tessera_engine_hooks::sample::{Sampler, commit_tokens};
 use tessera_engine_hooks::{
     Error, Event, ExactAdopt, Hooks, Kept, Marks, Reason, Request, Row, Sink, SlotSnaps, TapsBuf,
-    TapsIn, TokenLogprob, coalesce_len, exact_tail_split, mark_len, pad_cut, prompt_tail_split,
-    split_len,
+    TokenLogprob, coalesce_len, exact_tail_split, mark_len, pad_cut, prompt_tail_split, split_len,
 };
 use tessera_engine_settings::metrics::LoadGauge;
-use tessera_lower::Wants;
 use tessera_speculate_core::dflash_ttt::TttState;
 use tessera_speculate_core::follow::{agree_slot_drafts, agree_sums_u32s, sync_adopt};
 use tessera_speculate_core::guided::GuidedSeq;
@@ -70,6 +68,7 @@ pub struct BatchCore<'a> {
     /// KV pool growth, then idle pool size, as percents.
     pub pool: [usize; 2],
     pub suffix: SuffixCfg,
+    pub prog_vocab: Option<Arc<ProgVocab>>,
     pub gumbel_coupled: bool,
     /// Verify redraws from residual weights, not plain draws.
     pub residual_verify: bool,
@@ -97,10 +96,9 @@ impl<'a> BatchCore<'a> {
         let kept = paged
             .then(|| target.lanes().map(|l| mk(l.pages(), l.page)))
             .flatten();
-        let free = if kept.is_some() {
-            Vec::new()
-        } else {
-            (0..slots as u32).rev().collect()
+        let free = match kept.is_some() {
+            true => Vec::new(),
+            false => (0..slots as u32).rev().collect(),
         };
         Self {
             target,
@@ -117,6 +115,7 @@ impl<'a> BatchCore<'a> {
             admit: Box::new(admit::Headroom::default()),
             pool: [200, 200],
             suffix: SuffixCfg::default(),
+            prog_vocab: None,
             gumbel_coupled: false,
             residual_verify: true,
             draft_temp_cap_milli: 0,
@@ -369,7 +368,7 @@ impl<'a> Mtp<'a> {
         let spec_len = SpecLen::fixed(depth)
             .with_cost(CostModel::mtp())
             .with_mtp_seeds();
-        let cfg = DualCfg::of(spec_len, target.moe_shape());
+        let cfg = DualCfg::of_target(spec_len, target);
         let mut core = BatchCore::new(target, slots, max_ctx, true);
         core.visual_reuse = core.target.rank().is_none();
         let draft = Self {
@@ -580,7 +579,7 @@ impl BatchMtp<'_> {
         act.spec = self.cfg.spec_len.fresh();
         let cap = self.core.target.draft_vocab_cap();
         act.d.draft_vocab = DraftVocabState::new(&act.seq.history, cap);
-        act.seq.suffix = SuffixState::new(self.core.suffix, &act.seq.history);
+        act.seq.suffix = self.core.suffix_state(self.core.suffix, &act.seq.history);
     }
 
     /// Builds a prefilled answer. True when it ended.
@@ -696,56 +695,8 @@ impl BatchMtp<'_> {
             }
             let taps = self.core.target.step_taps_only(&rows);
             let taps = sync_adopt(self.core.target, taps)?;
-            let shifted = &seq.request.tokens[pos0 + 1..pos0 + len + 1];
-            if let Some((d_w, m_w)) = dual_widths {
-                let end = pos0 + len;
-                let pre = &mut seq.d;
-                if matches!(pre.phase, PrefillPhase::SoloDual) && end > pre.drop_before {
-                    let split = self.split_dual_taps(taps, len);
-                    let (dt, mt) = sync_adopt(self.core.target, split)?;
-                    if let Some(peer) = self.draft.dual.as_mut() {
-                        if (n - pre.drop_before) + peer.block <= peer.dflash.context() {
-                            let skip = pre.drop_before.saturating_sub(pos0);
-                            let (d_end, d_pos) =
-                                (end - pre.drop_before, pos0 + skip - pre.drop_before);
-                            let d_slot = if peer.dflash.slots() > 1 { seq.slot } else { 0 };
-                            let ing = peer.dflash.ingest_prefill_taps_synced(
-                                self.core.target,
-                                d_slot,
-                                seq.request.tokens[end],
-                                d_end,
-                                d_pos,
-                                TapsIn::Host(&dt[skip * d_w..]),
-                            );
-                            sync_adopt(self.core.target, ing)?;
-                            pre.d_ctx_pos = d_end;
-                        }
-                        peer.push_rows(&mut pre.d_buf, &dt, 0, len);
-                    }
-                    let ran = self.draft.drafter.run_taps(
-                        self.core.target,
-                        (seq.slot, pos0 as u32),
-                        shifted,
-                        TapsIn::Host(&mt),
-                        Wants::NONE,
-                        true,
-                    );
-                    sync_adopt(self.core.target, ran)?;
-                } else {
-                    let tail = self.prefill_tail(&mut pre.d_buf, &taps, len);
-                    sync_adopt(self.core.target, tail)?;
-                    let ran = self.run_mtp_prefill_chunk(
-                        seq.slot,
-                        pos0 as u32,
-                        shifted,
-                        &taps,
-                        0,
-                        (d_w, m_w),
-                    );
-                    sync_adopt(self.core.target, ran)?;
-                }
-                seq.d.mtp_valid = end;
-                seq.pos = end;
+            if let Some(widths) = dual_widths {
+                self.finish_dual_chunk(&mut seq, pos0, len, taps, widths)?;
             } else {
                 let done = self.finish_chunk(&mut seq, pos0, len, taps);
                 sync_adopt(self.core.target, done)?;

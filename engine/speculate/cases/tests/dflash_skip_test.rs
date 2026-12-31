@@ -202,6 +202,7 @@ check_tests! {
     glm53f_tree_verify => run_glm53f_tree;
     mistral5_tree_verify => run_mistral5_tree;
     bailing_tree_verify => run_bailing_tree;
+    bailing_tree_reuse => tree_reuse::bailing_tree_reuse;
     mla_tree_shards => mla_tree_shards;
     mla_tree_parity => mla_tree_parity;
     stateful_tree_verify => stateful_tree_verify;
@@ -379,4 +380,353 @@ fn tp_spec_kv_resize() {
         want,
         prompts
     );
+}
+
+#[derive(Default)]
+struct FillCounts {
+    fills: usize,
+    plain_fills: usize,
+    taps_only: usize,
+    logits_no_taps: usize,
+    logits_with_taps: usize,
+}
+
+struct FillSpy<'a> {
+    inner: &'a mut Engine,
+    counts: FillCounts,
+}
+
+impl<'a> FillSpy<'a> {
+    fn new(inner: &'a mut Engine) -> Self {
+        Self {
+            inner,
+            counts: FillCounts::default(),
+        }
+    }
+}
+
+impl tessera_engine_hooks::Hooks for FillSpy<'_> {
+    tessera_speculate_cases::fwd_hooks_common!(@spy);
+    fn fill_local(&mut self, r: &[tessera_engine::Row]) -> Result<(), tessera_engine::Error> {
+        self.counts.fills += 1;
+        tessera_engine_hooks::Hooks::fill_local(self.inner, r)
+    }
+    fn fill_no_taps_local(
+        &mut self,
+        r: &[tessera_engine::Row],
+    ) -> Result<(), tessera_engine::Error> {
+        self.counts.plain_fills += 1;
+        tessera_engine_hooks::Hooks::fill_no_taps_local(self.inner, r)
+    }
+    fn step_taps_only(
+        &mut self,
+        r: &[tessera_engine::Row],
+    ) -> Result<tessera_engine_hooks::TapsBuf, tessera_engine::Error> {
+        self.counts.taps_only += 1;
+        tessera_engine_hooks::Hooks::step_taps_only(self.inner, r)
+    }
+    fn logits_local(
+        &mut self,
+        r: &[tessera_engine::Row],
+        p: &[u32],
+        t: bool,
+        k: bool,
+    ) -> Result<(Vec<f32>, usize, Option<tessera_engine_hooks::TapsBuf>), tessera_engine::Error>
+    {
+        if t {
+            self.counts.logits_with_taps += 1;
+        } else {
+            self.counts.logits_no_taps += 1;
+        }
+        tessera_engine_hooks::Hooks::logits_local(self.inner, r, p, t, k)
+    }
+}
+
+#[test]
+fn prewindow_plain_fill() {
+    use tessera_engine::testing::gen_events;
+    use tessera_engine::{Event, Request};
+    use tessera_speculate_cases::testing::{kept_count, open_drafter, run_each};
+    let settings = host_settings();
+    let (cfg, spec) = toy_tapped(2, 48);
+    let t_graph = stepper::<Norm, Swiglu>(&cfg);
+    let mut win_cfg = dflash::Config::toy(&spec, 4, 0, 2, 48);
+    win_cfg.sliding_window = Some(6);
+    let d_graph = dflash::stepper::<Norm>(&win_cfg);
+    let (tw, dw) = (
+        weights(&t_graph, &mut Noise(179)),
+        weights(&d_graph, &mut Noise(181)),
+    );
+    let open_t = || open_target(&t_graph, &tw, 48, &settings);
+    let open_d = || open_dr(&d_graph, &dw, 48, &settings);
+    let solo_ids = |p: &[u32], m: usize| {
+        let (mut t, mut d) = (open_t(), open_d());
+        let (evs, _) = spec_events(|e| {
+            Speculate::new(&mut t, &mut d)
+                .unwrap()
+                .with_prefill_chunk(3)
+                .generate(req(p, m), e)
+        });
+        collect_ids(&evs)
+    };
+    let p1: Vec<u32> = (0..22).map(|i| (i % 7) + 1).collect();
+    let p_short = [3u32, 5, 2];
+    let mut p3 = p1.clone();
+    p3.extend_from_slice(&[5, 2, 4, 1, 6, 3, 2, 7, 1, 4, 2, 5, 3, 6]);
+    let (want_p1, want_short, want_p3) =
+        (solo_ids(&p1, 8), solo_ids(&p_short, 6), solo_ids(&p3, 6));
+
+    // 1. Windowed BatchDFlash skips pre-window taps via fill_no_taps_local.
+    let (mut te, mut dr) = (open_t(), open_d());
+    let mut spy = FillSpy::new(&mut te);
+    {
+        let mut b = BatchDFlash::new(&mut spy, &mut dr)
+            .unwrap()
+            .with_prefill_chunk(3);
+        assert_eq!(ids_of(&run_all(&mut b, asks(&[(&p1, 8)])))[0], want_p1);
+    }
+    assert_eq!(
+        (
+            spy.counts.plain_fills,
+            spy.counts.fills,
+            spy.counts.taps_only
+        ),
+        (5, 0, 2)
+    );
+    let batch_stats = dr.tap_stats();
+
+    // 2. Single-chunk prompt finishes in one launch.
+    let (mut te_s, mut dr_s) = (open_t(), open_d());
+    let mut spy_s = FillSpy::new(&mut te_s);
+    {
+        let mut b = BatchDFlash::new(&mut spy_s, &mut dr_s)
+            .unwrap()
+            .with_prefill_chunk(3);
+        assert_eq!(
+            ids_of(&run_all(&mut b, asks(&[(&p_short, 6)]))),
+            [want_short]
+        );
+    }
+    assert_eq!(
+        (
+            spy_s.counts.plain_fills,
+            spy_s.counts.fills,
+            spy_s.counts.taps_only
+        ),
+        (0, 0, 0)
+    );
+
+    // 3. Prefix-cache resume skips pre-window taps via fill_no_taps_local.
+    let (mut te_r, mut dr_r) = (open_t(), open_d());
+    let mut spy_r = FillSpy::new(&mut te_r);
+    let (got_r, kept_r) = {
+        let mut b = BatchDFlash::new(&mut spy_r, &mut dr_r)
+            .unwrap()
+            .with_prefill_chunk(3);
+        b.reuse();
+        let evs = run_each(&mut b, asks(&[(&p1, 6), (&p3, 6)]));
+        (ids_of(&evs), kept_count(&evs[1]))
+    };
+    assert_eq!(kept_r, 22);
+    assert_eq!(got_r[1], want_p3);
+    assert_eq!(
+        (
+            spy_r.counts.plain_fills,
+            spy_r.counts.fills,
+            spy_r.counts.taps_only
+        ),
+        (7, 0, 4)
+    );
+
+    // 4. Solo windowed Speculate matches taps via fill_no_taps_local.
+    let (mut te_solo, mut dr_solo) = (open_t(), open_d());
+    let mut spy_solo = FillSpy::new(&mut te_solo);
+    let (solo_evs, _) = spec_events(|e| {
+        Speculate::new(&mut spy_solo, &mut dr_solo)
+            .unwrap()
+            .with_prefill_chunk(3)
+            .generate(req(&p1, 8), e)
+    });
+    assert_eq!(collect_ids(&solo_evs), want_p1);
+    assert_eq!(dr_solo.tap_stats(), batch_stats);
+    assert_eq!(
+        (
+            spy_solo.counts.plain_fills,
+            spy_solo.counts.fills,
+            spy_solo.counts.taps_only
+        ),
+        (5, 0, 2)
+    );
+
+    // 5. Windowed BatchDFlash prompt_logprobs gates taps via RoundHost::need_taps.
+    let lp_req = || Request {
+        prompt_logprobs: Some(1),
+        ..req(&p1, 6)
+    };
+    let want_lp = gen_events(&mut open_t(), lp_req());
+    let (solo_lp, _) = spec_events(|e| {
+        let (mut t, mut d) = (open_t(), open_d());
+        Speculate::new(&mut t, &mut d)
+            .unwrap()
+            .with_prefill_chunk(3)
+            .generate(lp_req(), e)
+    });
+    let lp_scores = |evs: &[Event]| -> Vec<(u32, f32)> {
+        evs.iter()
+            .filter_map(|e| match e {
+                Event::PromptLogprobs(v) => Some(v),
+                _ => None,
+            })
+            .flatten()
+            .map(|lp| (lp.token, lp.logprob))
+            .collect()
+    };
+    let (mut te_lp, mut dr_lp) = (open_t(), open_d());
+    let mut spy_lp = FillSpy::new(&mut te_lp);
+    let got_lp = {
+        let mut b = BatchDFlash::new(&mut spy_lp, &mut dr_lp)
+            .unwrap()
+            .with_prefill_chunk(3);
+        run_all(&mut b, vec![lp_req()]).pop().unwrap()
+    };
+    assert_eq!(collect_ids(&got_lp), collect_ids(&want_lp));
+    let (got_s, want_s, solo_s) = (lp_scores(&got_lp), lp_scores(&want_lp), lp_scores(&solo_lp));
+    assert_eq!(got_s.len(), want_s.len());
+    for ((gt, gl), (wt, wl)) in got_s.iter().zip(&want_s) {
+        assert_eq!(gt, wt);
+        assert!((gl - wl).abs() < 1e-5, "{gl} vs {wl}");
+    }
+    assert_eq!(
+        got_s
+            .iter()
+            .map(|(t, l)| (*t, l.to_bits()))
+            .collect::<Vec<_>>(),
+        solo_s
+            .iter()
+            .map(|(t, l)| (*t, l.to_bits()))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        (spy_lp.counts.logits_no_taps, spy_lp.counts.logits_with_taps),
+        (5, 3)
+    );
+
+    // 6. Non-windowed drafter remains on fill_local to preserve plan-sharing.
+    let plain_dg = dflash::stepper::<Norm>(&dflash::Config::toy(&spec, 4, 0, 2, 16));
+    let mut te_nw = open_target(&t_graph, &weights(&t_graph, &mut Noise(191)), 48, &settings);
+    let mut dr_nw = open_drafter(
+        &plain_dg,
+        &weights(&plain_dg, &mut Noise(193)),
+        16,
+        4,
+        0,
+        &settings,
+    );
+    let mut spy_nw = FillSpy::new(&mut te_nw);
+    {
+        let mut b = BatchDFlash::new(&mut spy_nw, &mut dr_nw)
+            .unwrap()
+            .with_prefill_chunk(3);
+        let _ = run_all(&mut b, asks(&[(&p1, 6)]));
+    }
+    assert!(spy_nw.counts.fills > 0 && spy_nw.counts.plain_fills == 0);
+}
+
+#[test]
+fn headroom_grows_kv() {
+    use std::sync::mpsc;
+    use tessera_engine::Settings;
+    use tessera_engine::testing::{float_weights, open_engine};
+    use tessera_engine_hooks::Kept;
+    use tessera_speculate::{BatchMtp, MtpDrafter};
+    use tessera_speculate_cases::testing::open_drafter;
+    use tessera_speculate_cases::testing::tp_kv_grow::{
+        dflash_pair, greedy, mtp_pair, paged_recipe, ramp,
+    };
+
+    // Prompts near context still request full headroom without clamping.
+    let mut full = Kept::paged(4, 131_072, 512, 64);
+    let s0 = full.admit(&vec![1u32; 15_479], 0).unwrap().0;
+    full.grow(s0, 15_479).unwrap();
+    assert_eq!(
+        (
+            full.admit_hard_grow(15_482),
+            full.admit_grow_pages(15_482, 15_482, 2048),
+            full.admit_grow_pages(15_482, 0, 2048),
+        ),
+        (None, Some(516), None)
+    );
+    let mut near = Kept::paged(4, 1024, 24, 64);
+    let n0 = near.admit(&vec![3u32; 512], 0).unwrap().0;
+    near.grow(n0, 512).unwrap();
+    assert_eq!(near.admit_hard_grow(960), None);
+    assert_eq!(near.admit_grow_pages(960, 960, 256), Some(27));
+
+    let (recipe, settings) = (paged_recipe(), Settings::default());
+    let (p0, p1) = (ramp(14, 1), ramp(14, 3));
+    let asks = || vec![req(&p0, 10), req(&p1, 10)];
+
+    // BatchDFlash grows a 2-page pool to seat both concurrently.
+    let (tg, dg) = dflash_pair();
+    let (tw, dw) = (weights(&tg, &mut Noise(197)), weights(&dg, &mut Noise(199)));
+    let want_df = greedy(&tg, 197, &settings, asks());
+    let mut te = open_engine(&tg, &tw, 64, &recipe, &settings);
+    let mut dr = open_drafter(&dg, &dw, 64, 4, 0, &settings);
+    let mut hooks = CollectiveKvHooks::new(&mut te, 2, None);
+    let mut max_live = 0usize;
+    let rxs = {
+        let mut b = BatchDFlash::new(&mut hooks, &mut dr)
+            .unwrap()
+            .with_knobs(|k, n| (k == "spec" && n == "headroom_rows").then_some(16));
+        let mut rxs = Vec::new();
+        for r in asks() {
+            let (tx, rx) = mpsc::channel();
+            b.submit(r, Box::new(move |e| tx.send(e).is_ok()));
+            rxs.push(rx);
+        }
+        while b.step().unwrap() {
+            max_live = max_live.max(b.active.len() + b.prefilling.len());
+        }
+        rxs
+    };
+    let got_df: Vec<_> = rxs
+        .into_iter()
+        .map(|rx| collect_ids(&rx.try_iter().collect::<Vec<_>>()))
+        .collect();
+    assert_eq!(got_df, want_df);
+    assert_eq!(max_live, 2, "BatchDFlash serialized under headroom");
+    assert!(hooks.resizes.iter().any(|&p| p >= 3), "{:?}", hooks.resizes);
+
+    // BatchMtp grows a 2-page pool to seat both concurrently.
+    let (tg, mg) = mtp_pair();
+    let (tw, mw) = (weights(&tg, &mut Noise(211)), float_weights(&mg, 223));
+    let want_mtp = greedy(&tg, 211, &settings, asks());
+    let mut te = open_engine(&tg, &tw, 64, &recipe, &settings);
+    let mut mtp = MtpDrafter::open(mg, 64, &recipe, &settings).unwrap();
+    mtp.load(&mw).unwrap();
+    mtp.lanes_mut().unwrap().set_pool(2);
+    let mut hooks = CollectiveKvHooks::new(&mut te, 2, None);
+    let mut max_live = 0usize;
+    let rxs = {
+        let mut b = BatchMtp::new(&mut hooks, &mut mtp, 2)
+            .unwrap()
+            .with_admit_headroom(16);
+        let mut rxs = Vec::new();
+        for r in asks() {
+            let (tx, rx) = mpsc::channel();
+            b.submit(r, Box::new(move |e| tx.send(e).is_ok()));
+            rxs.push(rx);
+        }
+        while b.step().unwrap() {
+            max_live = max_live.max(b.active.len() + b.prefilling.len());
+        }
+        rxs
+    };
+    let got_mtp: Vec<_> = rxs
+        .into_iter()
+        .map(|rx| collect_ids(&rx.try_iter().collect::<Vec<_>>()))
+        .collect();
+    assert_eq!(got_mtp, want_mtp);
+    assert_eq!(max_live, 2, "BatchMtp serialized under headroom");
+    assert!(hooks.resizes.iter().any(|&p| p >= 3), "{:?}", hooks.resizes);
 }

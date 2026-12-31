@@ -114,8 +114,10 @@ pub(crate) struct Cover<'a> {
     pub(crate) rules: Vec<&'static Rule>,
     /// Rules that target the device's GPU backend.
     pub(crate) gpu_rules: Vec<&'static Rule>,
-    /// Pre-bucketed rules by node category for all zones.
-    pub(crate) all_buckets: RuleBuckets,
+    /// Rules without GPU backend limits, for CPU zones.
+    pub(crate) cpu_rules: Vec<&'static Rule>,
+    /// Pre-bucketed rules by node category for CPU zones.
+    pub(crate) cpu_buckets: RuleBuckets,
     /// Pre-bucketed rules by node category for GPU zones.
     pub(crate) gpu_buckets: RuleBuckets,
     /// The rule the device favors, if it names one.
@@ -617,7 +619,7 @@ impl<'a> Cover<'a> {
         }
         // A kernel the device cannot run is not a way.
         let platform = &self.device.platform;
-        if drafts.iter().any(|d| !d.kernel.needs().fits(platform)) {
+        if drafts.iter().any(|d| !d.kernel.fits(platform)) {
             return Err(Why::Platform);
         }
         Ok(())
@@ -654,7 +656,11 @@ impl<'a> Cover<'a> {
         // The zone must also cover each root the drafts absorb.
         let mut own = 0.0;
         for (r, u, n) in absorbed {
-            own += self.solve(r, zone).ok_or(Why::Unsolved(r.0))? * (u as f64 / n as f64);
+            if let Some(c) = self.solve(r, zone) {
+                own += c * (u as f64 / n as f64);
+            } else if !(u == n && self.tree.joins_square(r)) {
+                return Err(Why::Unsolved(r.0));
+            }
         }
         // Restore credit a read took for a recomputed non-root.
         cost += self.recomputed(t, zone, read_buf, write_buf);
@@ -740,7 +746,15 @@ impl<'a> Cover<'a> {
                 stack.push(r);
                 deeper = true;
             }
-            for rule in &self.rules {
+            let has_gpu = self
+                .zones()
+                .any(|z| self.device.cluster.kind(z as usize) == ZoneKind::Gpu);
+            let rules = if has_gpu {
+                &self.gpu_rules
+            } else {
+                &self.cpu_rules
+            };
+            for rule in rules {
                 if rule.propose.regions() && self.tree.regions_at(t).is_empty() {
                     continue;
                 }
@@ -767,14 +781,14 @@ impl<'a> Cover<'a> {
     pub(crate) fn rules_in(&self, kind: ZoneKind) -> &[&'static Rule] {
         match kind {
             ZoneKind::Gpu => &self.gpu_rules,
-            _ => &self.rules,
+            _ => &self.cpu_rules,
         }
     }
 
     fn bucket(&self, kind: ZoneKind, term: usize, has_region: bool) -> &[(usize, &'static Rule)] {
         match kind {
             ZoneKind::Gpu => self.gpu_buckets.get(term, has_region),
-            _ => self.all_buckets.get(term, has_region),
+            _ => self.cpu_buckets.get(term, has_region),
         }
     }
 
@@ -862,7 +876,7 @@ impl<'a> Cover<'a> {
             && favorite.propose.at(self.tree, n).is_some_and(|drafts| {
                 let p = &self.device.platform;
                 let runs = |d: &Draft| {
-                    fits(d, kind) && d.kernel.needs().fits(p) && grid_mismatch(d, kind).is_none()
+                    fits(d, kind) && d.kernel.fits(p) && grid_mismatch(d, kind).is_none()
                 };
                 ways(drafts).into_iter().any(|w| w.iter().all(runs))
             });

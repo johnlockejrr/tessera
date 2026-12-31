@@ -5,7 +5,7 @@ use tessera_codegen::prelude::*;
 use tessera_lower::form::{F32_FORM, Load as Stored};
 use tessera_lower::{
     Arg, Draft, Extent, Keeping, Kernel, Launch, Load, Ops, Read, Shape, Source, Step, T, Tree,
-    ZoneKind, sites,
+    ZoneKind,
 };
 
 /// Compressed group pooling for whole-sequence and ragged modes.
@@ -644,7 +644,7 @@ fn pick_load(k: &PickStep, _: usize) -> Option<Load> {
 }
 
 fn propose(zone: ZoneKind, tree: &Tree, at: T) -> Option<Vec<Draft>> {
-    let site: sites::GroupIndex = tree.site(at)?;
+    let site: tessera_sites::GroupIndex = tree.site(at)?;
     if site.cfg.tree {
         return None;
     }
@@ -660,6 +660,7 @@ fn propose(zone: ZoneKind, tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let (ragged, context, kept, g_form) = match site.state {
         Some(([_, gk], _)) => {
             let (_, kept, context) = tree.kept_layout(gk)?;
+            crate::group_plan::rows_together(kept, context, ratio).then_some(())?;
             (true, context, kept, tree.group_cache_form(q))
         }
         None => (false, site.context, kept::DENSE, F32_FORM),

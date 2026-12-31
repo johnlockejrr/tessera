@@ -2,12 +2,14 @@
 
 use crate::testing::helpers::{assert_chi2, prob};
 use crate::testing::{open_dflash, spec_events};
-use tessera_engine::Sampling;
 use tessera_engine::comm::{Reader, Writer};
-use tessera_engine::testing::{collect_ids, gen_ids, host_settings, open_target, req};
+use tessera_engine::testing::{
+    collect_ids, float_weights, gen_ids, host_settings, open_engine, open_target, req,
+};
+use tessera_engine::{Recipe, Sampling, qwen35 as q};
 use tessera_engine_hooks::sample::{Sampler, Target, Weights, accept};
-use tessera_speculate::{CostModel, SpecLen, Speculate};
-use tessera_speculate_core::suffix::{SuffixCfg, SuffixState};
+use tessera_speculate::{BatchCore, BatchMtp, CostModel, MtpDrafter, SpecLen, Speculate};
+use tessera_speculate_core::suffix::{ProgVocab, SuffixCfg, SuffixState};
 use tessera_testkit::{Noise, weights};
 
 /// Runs exact 0-TV Dirac, high-M scaling, and end-to-end suffix checks.
@@ -27,6 +29,9 @@ pub(super) fn run_dirac_checks() {
     check_legacy_parity();
     check_high_m_scaling();
     check_high_m_e2e();
+    check_sam_template();
+    check_suffix_prog();
+    check_prog_wired();
 }
 
 fn check_dirac_analytical() {
@@ -305,6 +310,7 @@ fn check_legacy_parity() {
         min_len: 4,
         max_k: 64,
         bypass_min: 6,
+        ..SuffixCfg::default()
     };
     let mut st64 = SuffixState::new(cfg64, &hist);
     let r1_hi = st64.peek_bypass(&hist, &[], &spec, 64).unwrap();
@@ -377,6 +383,7 @@ fn check_high_m_scaling() {
             min_len: 4,
             max_k,
             bypass_min: 6,
+            ..SuffixCfg::default()
         };
         let mut hist = prompt.clone();
         hist.extend_from_slice(&prompt[..10]);
@@ -409,6 +416,7 @@ fn check_high_m_scaling() {
         min_len: 4,
         max_k: 160,
         bypass_min: 6,
+        ..SuffixCfg::default()
     };
     let mut h_short: Vec<u32> = (10..400).collect();
     h_short.extend_from_slice(&[9999, 10, 11, 12, 13, 14, 15]);
@@ -565,4 +573,194 @@ fn check_high_m_e2e() {
         });
         assert_eq!(collect_ids(&evs).len(), 32);
     }
+}
+
+fn check_sam_template() {
+    // Guard variable slots and match deterministic self-generated templates.
+    let mut h = vec![999u32];
+    let mut st = SuffixState::new(SuffixCfg::default(), &h);
+    (0..4u32).for_each(|r| h.extend([10, 11, 12, 13, 14, 15, 500 + r, 20, 21, 22, 23, 24, 25]));
+    let sp = SpecLen::fixed(5).with_cost(CostModel::default());
+    h.extend([10, 11]);
+    assert!(!st.stitch((&h, &[]), &mut vec![12, 13, 14, 15], (&sp, None, 32)));
+    h.extend([12, 13, 14, 15, 599]);
+    let mut det = vec![20, 21, 22, 23];
+    assert!(st.stitch((&h, &[]), &mut det, (&sp, None, 32)) && det[4..6] == [24, 25]);
+    // Bounded span stops at agreement and self_gap codec round-trips.
+    let cfg = SuffixCfg {
+        min_len: 4,
+        max_k: 64,
+        bypass_min: 5,
+        self_gap: 0,
+        prog: true,
+    };
+    let mut hs = vec![999u32];
+    let mut sts = SuffixState::new(cfg, &hs);
+    (0..3u32).for_each(|r| hs.extend([30, 31, 32, 33, 34, 40, 41, 42, 800 + r, 90, 91]));
+    hs.extend([30, 31, 32, 33, 34]);
+    assert_eq!(sts.peek_bypass(&hs, &[], &sp, 32), Some(vec![40, 41, 42]));
+    let (mut w, mut bad, mut bw) = (Writer(Vec::new()), Writer(Vec::new()), Writer(Vec::new()));
+    cfg.encode(&mut w);
+    bad.u64s(&[4, 64, 5, 9]);
+    cfg.encode_batch(&mut bw, [64, 200, 200, 3, 3, 7], 1, 500, false, 32);
+    assert_eq!(SuffixCfg::decode(&mut Reader(&w.0)), Some(cfg));
+    assert!(SuffixCfg::decode(&mut Reader(&bad.0)).is_none());
+    assert_eq!(SuffixCfg::decode_batch(&mut Reader(&bw.0)).unwrap().1, cfg);
+}
+
+fn check_suffix_prog() {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    let single_map: HashMap<u32, String> = (0u32..10).map(|d| (100 + d, d.to_string())).collect();
+    let v_single = Arc::new(ProgVocab::from_digits(&single_map).unwrap());
+    let comma_sp = 502u32;
+
+    let mut flat = CostModel::dflash();
+    (flat.base_ms, flat.per_row_ms) = (40.0, 0.5);
+    let spec_flat = SpecLen::fixed(6).with_cost(flat);
+
+    // Template-gate rejection and bypass_min=0 fall through to prog.
+    let delim = [901u32, 902, 903, 904, 905, 906];
+    let mut h_gate = Vec::new();
+    for tok in [101u32, 102, 103] {
+        h_gate.push(tok);
+        h_gate.extend_from_slice(&delim);
+    }
+    let mut st_gate =
+        SuffixState::new(SuffixCfg::default(), &h_gate).with_prog_vocab(Some(v_single.clone()));
+    let got_gate = st_gate
+        .peek_bypass(&h_gate, &[], &spec_flat, 14)
+        .expect("template_gate rejection must fall through to prog");
+    assert_eq!(got_gate[0], 104);
+    assert_eq!(&got_gate[1..7], &delim);
+    assert_eq!(got_gate[7], 105);
+
+    let cfg_no_sam_bypass = SuffixCfg {
+        bypass_min: 0,
+        prog: true,
+        ..SuffixCfg::default()
+    };
+    let mut st_nb =
+        SuffixState::new(cfg_no_sam_bypass, &h_gate).with_prog_vocab(Some(v_single.clone()));
+    let got_nb = st_nb
+        .peek_bypass(&h_gate, &[], &spec_flat, 8)
+        .expect("bypass_min=0 still runs prog");
+    assert_eq!(got_nb[0], 104);
+
+    // Confirmed hot prog streak exceeds k=35 via p_hi=0.995.
+    let mut hi_cost = CostModel::dflash();
+    (hi_cost.base_ms, hi_cost.per_row_ms) = (20.0, 0.5);
+    let mut spec_hi = SpecLen::fixed(6).with_cost(hi_cost);
+    assert!(!spec_hi.observe_verify(1, 20.0) && spec_hi.observe_verify(1, 20.0));
+    let cfg96 = SuffixCfg {
+        max_k: 96,
+        ..SuffixCfg::default()
+    };
+    let mut h_hot = vec![101, comma_sp, 102, comma_sp, 103, comma_sp];
+    let mut st_hot = SuffixState::new(cfg96, &h_hot).with_prog_vocab(Some(v_single.clone()));
+    let cold = st_hot
+        .peek_bypass(&h_hot, &[], &spec_hi, 96)
+        .expect("cold prog");
+    assert!(cold.len() <= 35, "cold prog len={}", cold.len());
+    st_hot.set_direct(cold.len());
+    assert_eq!(st_hot.observe(cold.len(), cold.len()), (0, 0));
+    assert!(st_hot.is_hot());
+    h_hot.extend_from_slice(&cold);
+    let hot = st_hot
+        .peek_bypass(&h_hot, &[], &spec_hi, 96)
+        .expect("hot prog");
+    assert!(
+        hot.len() > 35,
+        "confirmed hot prog should exceed k=35 via p_hi=0.995, got {}",
+        hot.len()
+    );
+
+    // Mode-B stitch appends prog continuation when SAM misses.
+    let h_st = vec![101, comma_sp, 102, comma_sp];
+    let mut st_mode_b =
+        SuffixState::new(SuffixCfg::default(), &h_st).with_prog_vocab(Some(v_single));
+    let mut drafts = vec![103, comma_sp];
+    assert!(st_mode_b.stitch((&h_st, &[]), &mut drafts, (&spec_flat, None, 15)));
+    assert!(drafts.len() >= 6, "stitched drafts={drafts:?}");
+    assert_eq!(&drafts[2..6], &[104, comma_sp, 105, comma_sp]);
+    assert_eq!(st_mode_b.draft_split(), (2, drafts.len() - 2));
+
+    // Chunked BPE digit vocab avoids mid-number truncation.
+    let mut chunk_map: HashMap<u32, String> = HashMap::new();
+    let (t784, t841, t900, t961, t102, t4, t108, t9) = (784, 841, 900, 961, 202, 104, 208, 109);
+    for (id, s) in [
+        (t784, "784"),
+        (t841, "841"),
+        (t900, "900"),
+        (t961, "961"),
+        (t102, "102"),
+        (t4, "4"),
+        (t108, "108"),
+        (t9, "9"),
+    ] {
+        chunk_map.insert(id, s.into());
+    }
+    let v_chunk = Arc::new(ProgVocab::from_digits(&chunk_map).unwrap());
+    let h_sq = vec![
+        t784, comma_sp, t841, comma_sp, t900, comma_sp, t961, comma_sp,
+    ];
+    let mut st_sq = SuffixState::new(SuffixCfg::default(), &h_sq).with_prog_vocab(Some(v_chunk));
+    // Tight budget avoids truncating multi-token numbers mid-integer.
+    assert_eq!(st_sq.peek_bypass(&h_sq, &[], &spec_flat, 1), None);
+    assert_eq!(
+        st_sq.peek_bypass(&h_sq, &[], &spec_flat, 2),
+        Some(vec![t102, t4])
+    );
+    assert_eq!(
+        st_sq.peek_bypass(&h_sq, &[], &spec_flat, 4),
+        Some(vec![t102, t4, comma_sp])
+    );
+    assert_eq!(
+        st_sq.peek_bypass(&h_sq, &[], &spec_flat, 5),
+        Some(vec![t102, t4, comma_sp, t108, t9])
+    );
+}
+
+fn check_prog_wired() {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    let digits: HashMap<u32, String> = (0u32..10).map(|d| (10 + d, d.to_string())).collect();
+    let vocab = Arc::new(ProgVocab::from_digits(&digits).unwrap());
+    let hist = [11u32, 5, 12, 5, 13, 5];
+    let mut flat = CostModel::dflash();
+    (flat.base_ms, flat.per_row_ms) = (40.0, 0.5);
+    let spec = SpecLen::fixed(6).with_cost(flat);
+    let (s, r, mut c) = (host_settings(), Recipe::default(), q::small());
+    (c.stack.max_seqs, c.stack.max_context) = (1, 32);
+    c.stack.taps = vec![q::mtp_tap_layer(&c)];
+    let (tg, mg) = (q::stepper(&c), q::mtp_stepper(&q::mtp_config(&c)));
+    let (tw, mw) = (weights(&tg, &mut Noise(11)), float_weights(&mg, 13));
+    let mut e = open_engine(&tg, &tw, 32, &r, &s);
+    {
+        let mut core = BatchCore::new(&mut e, 1, 32, false);
+        let mut plain = core.suffix_state(SuffixCfg::default(), &hist);
+        assert!(plain.peek_bypass(&hist, &[], &spec, 14).is_none());
+        core.prog_vocab = Some(vocab.clone());
+        let mut wired = core.suffix_state(SuffixCfg::default(), &hist);
+        let got = wired.peek_bypass(&hist, &[], &spec, 14).unwrap();
+        assert_eq!(&got[..4], &[14, 5, 15, 5]);
+    }
+    let mut d = MtpDrafter::open(mg, 32, &r, &s).unwrap();
+    d.load(&mw).unwrap();
+    let mut batch = BatchMtp::new(&mut e, &mut d, 2)
+        .unwrap()
+        .with_spec_len(spec.clone())
+        .with_prog_vocab(Some(vocab));
+    batch.submit(req(&hist, 4), Box::new(|_| true));
+    while batch.active.is_empty() {
+        batch.step().unwrap();
+    }
+    let got = batch.active[0]
+        .seq
+        .suffix
+        .peek_bypass(&hist, &[], &spec, 14)
+        .unwrap();
+    assert_eq!(&got[..4], &[14, 5, 15, 5]);
 }

@@ -263,3 +263,50 @@ fn key_share_align() {
     assert_ne!(one, with_align(&[("w", [16, 64])]));
     assert_ne!(one, with_align(&[("x", [16, 128])]));
 }
+#[test]
+fn solo_pool_grow() {
+    let mk = |f: &[&str]| {
+        let mut shape = tessera_lower::Knobs::default();
+        f.iter().for_each(|x| shape.parse(x).unwrap());
+        let kept = &tessera_lower::kept::PAGED16;
+        Recipe {
+            kept,
+            kept_rows: Some(256),
+            shape,
+            ..Recipe::default()
+        }
+    };
+    let g = stepper::<Norm, Swiglu>(&Config::toy(1, 256));
+    for (flags, want) in [(&["kv:grow_percent=150"][..], 6), (&[][..], 8)] {
+        let mut e = Engine::open(g.clone(), 256, &mk(flags), &host_settings()).unwrap();
+        let page = e.lanes.as_ref().unwrap().page;
+        (e.min_pool_pages, e.max_pool_pages) = (4, 16);
+        assert_eq!(e.sync_kv_pool(4).unwrap(), 4);
+        e.grow_solo_pool(&[crate::testing::row(0, 1, (4 * page) as u32)])
+            .unwrap();
+        assert_eq!(e.lanes.as_ref().unwrap().pages(), want);
+    }
+}
+#[test]
+fn w5a_admit_and_warm() {
+    let e1 = crate::testing::toy_knobs(2, &["batch:admit_wait_ms=0", "kv:exact_tail_split=0"]);
+    let a = |e: &Engine| (e.knob("batch", "admit_wait_ms", 0), e.admit_wait_ms());
+    assert!(a(&crate::testing::toy_knobs(2, &[])) == (None, 2) && a(&e1) == (Some(0), 0));
+    assert_eq!(e1.knob("kv", "exact_tail_split", 0), Some(0));
+    let mut e = open_toy(8, 16384, false, &Recipe::default());
+    let mut o = open_toy(8, 16384, false, &knob_recipe(&["kv:exact_tail_split=0"]));
+    (e.stateful, o.stateful) = (true, true);
+    let (c, m) = (e.warm_contexts(64, true, 64), e.multi_prefill_all(512, 512));
+    assert!(c.contains(&4096) && c.contains(&16384) && o.warm_contexts(64, true, 64) == [64]);
+    assert!([(4, 4), (4, 1), (8, 8), (8, 1)].map(|(a, b)| m.contains(&(512, a, b))) == [true; 4]);
+    let (mut cfg, h) = (Config::toy(4, 131_072), tessera_run::testing::host());
+    cfg.stack.taps = vec![1];
+    let g = stepper::<Norm, Swiglu>(&cfg);
+    let f = [1, 4096, 8192, 16384, 32768, 65536, 131_072];
+    let w = |ks: &[&str]| Engine::open(g.clone(), 131_072, &knob_recipe(ks), &h).unwrap();
+    let (ed, ec, s) = (w(&[]), w(&["warm:per_slot_cap=8"]), [1, 8192, 32768, 65536]);
+    let wc = |x: &Engine, r, c| x.warm_contexts(r, false, c);
+    assert!([2, 4, 7, 9, 16, 24, 32].map(|r| wc(&ed, r, 1) == f) == [true; 7]);
+    assert!(wc(&ed, 40, 1) == s && wc(&ed, 4, 8192) == [8192]);
+    assert!(wc(&ec, 8, 1) == f && wc(&ec, 12, 1) == s && wc(&w(&["spec:suffix_min=0"]), 4, 1) == f);
+}

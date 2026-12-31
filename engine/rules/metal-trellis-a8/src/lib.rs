@@ -54,6 +54,18 @@ pub fn mode([on, block]: [usize; 2], [k2, book]: [u32; 2], turned: bool, k: usiz
     1 + u32::from(block != 0)
 }
 
+macro_rules! a8_dense_row {
+    ($kn:literal) => {
+        [
+            concat!("tm_densetx16_a8tok_", $kn),
+            concat!("tm_densetx32_a8tok_", $kn),
+            concat!("tm_densetx48_a8tok_", $kn),
+            concat!("tm_densetx_a8tok_", $kn),
+            concat!("tm_densetx128_a8tok_", $kn),
+        ]
+    };
+}
+
 macro_rules! a8_tok_row {
     ($pfx:literal, $kn:literal) => {
         [
@@ -74,6 +86,17 @@ macro_rules! a8_blk_row {
     };
 }
 
+fn dense_tok_tier(bm: usize) -> usize {
+    match bm {
+        16 => 0,
+        32 => 1,
+        48 => 2,
+        64 => 3,
+        128 => 4,
+        _ => panic!("unsupported dense A8 token bm {bm}"),
+    }
+}
+
 fn tok_tier(bm: usize) -> usize {
     match bm {
         16 => 0,
@@ -86,14 +109,14 @@ fn tok_tier(bm: usize) -> usize {
 
 /// Dense matmul entry for tile height, book, width, and `mode`.
 pub fn dense_entry(bm: usize, book: u32, bits: u32, mode: u32) -> &'static str {
-    const FIXED: &[(u32, u32, [&str; 4])] = &[
-        (PMUL1X_F16, 4, a8_tok_row!("densetx", "k2")),
-        (PMUL1X_F16, 5, a8_tok_row!("densetx", "k2p5")),
-        (PMUL1X_F16, 6, a8_tok_row!("densetx", "k3")),
-        (PMUL1X_F16, 8, a8_tok_row!("densetx", "k4")),
-        (PMUL1X_F16, 9, a8_tok_row!("densetx", "k4p5")),
-        (MUL1_F16, 10, a8_tok_row!("densetx", "m1f_k5")),
-        (MUL1_F16, 12, a8_tok_row!("densetx", "m1f_k6")),
+    const FIXED: &[(u32, u32, [&str; 5])] = &[
+        (PMUL1X_F16, 4, a8_dense_row!("k2")),
+        (PMUL1X_F16, 5, a8_dense_row!("k2p5")),
+        (PMUL1X_F16, 6, a8_dense_row!("k3")),
+        (PMUL1X_F16, 8, a8_dense_row!("k4")),
+        (PMUL1X_F16, 9, a8_dense_row!("k4p5")),
+        (MUL1_F16, 10, a8_dense_row!("m1f_k5")),
+        (MUL1_F16, 12, a8_dense_row!("m1f_k6")),
     ];
     match mode {
         2 => match book {
@@ -101,7 +124,7 @@ pub fn dense_entry(bm: usize, book: u32, bits: u32, mode: u32) -> &'static str {
             _ => "tm_densetx_a8_blk",
         },
         1 => {
-            let tier = tok_tier(bm);
+            let tier = dense_tok_tier(bm);
             if let Some((_, _, row)) = FIXED.iter().find(|&&(bk, k, _)| bk == book && k == bits) {
                 return row[tier];
             }
@@ -109,6 +132,7 @@ pub fn dense_entry(bm: usize, book: u32, bits: u32, mode: u32) -> &'static str {
                 [
                     "tm_densetx16_a8_m1f_tok",
                     "tm_densetx32_a8_m1f_tok",
+                    "tm_densetx48_a8_m1f_tok",
                     "tm_densetx_a8_m1f_tok",
                     "tm_densetx128_a8_m1f_tok",
                 ][tier]
@@ -116,6 +140,7 @@ pub fn dense_entry(bm: usize, book: u32, bits: u32, mode: u32) -> &'static str {
                 [
                     "tm_densetx16_a8_tok",
                     "tm_densetx32_a8_tok",
+                    "tm_densetx48_a8_tok",
                     "tm_densetx_a8_tok",
                     "tm_densetx128_a8_tok",
                 ][tier]
@@ -125,9 +150,9 @@ pub fn dense_entry(bm: usize, book: u32, bits: u32, mode: u32) -> &'static str {
     }
 }
 
-/// Prep words: int8 rows padded to tiles, then scales.
-pub fn prep_words(m: usize, k: usize, mode: u32) -> usize {
-    let rows = m.next_multiple_of(ROWS);
+/// Prep words: int8 rows padded to `pad`-row tiles, then scales.
+pub fn prep_words(m: usize, k: usize, mode: u32, pad: usize) -> usize {
+    let rows = m.next_multiple_of(pad.max(1));
     let scales = if mode == 2 { rows * (k / BLOCK) } else { rows };
     rows * k / 4 + scales
 }
@@ -227,7 +252,7 @@ pub fn pick_entry(bm: usize, book: u32, bits: u32, mode: u32) -> &'static str {
     work = self.rows * self.k,
     accepts = pick_prep_accepts,
     emits = f32_only,
-    needs = Needs::metal(THREADS, if self.mode == 2 { 0 } else { 2 * (THREADS / 32) * 4 }),
+    needs = Needs::metal(THREADS, if self.mode == 2 { 0 } else { (THREADS / 32) * 8 }),
     order = Order::PerConfig,
     source = Source::metal(self.text, if self.mode == 2 { "tm_picka8_prep_blk" } else { "tm_picka8_prep_tok" }),
     launches = pick_prep_launches,
@@ -246,6 +271,8 @@ pub struct PickA8Prep {
     pub su_form: &'static str,
     pub su_bytes_per_elem: usize,
     pub mode: u32,
+    /// Byte offset of indirect grid in `ids`, if used.
+    pub indirect_offset: Option<usize>,
     pub text: &'static str,
 }
 
@@ -257,11 +284,19 @@ fn pick_prep_accepts(p: &PickA8Prep, input: usize, form: &dyn Stored) -> bool {
     }
 }
 
+fn pick_prep_across(p: &PickA8Prep) -> usize {
+    if p.mode == 2 {
+        p.k / BLOCK
+    } else {
+        p.bm.div_ceil((p.bm / 4).max(1))
+    }
+}
+
 fn pick_prep_load(p: &PickA8Prep, _: usize) -> Option<Load> {
     let kb = p.k / BLOCK;
-    let passes = if p.mode == 1 && kb > 32 { 2.0 } else { 1.0 };
-    let across = if p.mode == 2 { kb } else { 4 };
-    let rpt = (p.bm / 4).max(1);
+    let passes = if p.mode == 1 && kb > 48 { 2.0 } else { 1.0 };
+    let across = pick_prep_across(p);
+    let rpt = if p.mode == 2 { 1 } else { (p.bm / 4).max(1) };
     let su_bytes = if p.su_code == 2 {
         (2 * p.count * kb) as f64
     } else {
@@ -273,7 +308,7 @@ fn pick_prep_load(p: &PickA8Prep, _: usize) -> Option<Load> {
         trips: if p.mode == 2 {
             1.0
         } else {
-            (rpt * kb.div_ceil(THREADS / 32)) as f64 * passes
+            (kb.div_ceil(THREADS / 32) * rpt) as f64 * passes
         },
         reads: vec![
             (4 * (p.rows / p.repeat) * p.k) as f64 * passes,
@@ -287,7 +322,7 @@ fn pick_prep_load(p: &PickA8Prep, _: usize) -> Option<Load> {
 }
 
 fn pick_prep_launches(p: &PickA8Prep, step: &Step) -> Vec<Launch> {
-    let across = if p.mode == 2 { p.k / BLOCK } else { 4 };
+    let across = pick_prep_across(p);
     let mut args = vec![
         step.read(0),
         step.read(1),
@@ -298,7 +333,10 @@ fn pick_prep_launches(p: &PickA8Prep, step: &Step) -> Vec<Launch> {
         args.push(Arg::count(c));
     }
     args.push(Arg::value(&p.su_code));
-    let shape = Shape::grid((across, p.tiles), THREADS);
+    let shape = match p.indirect_offset {
+        Some(off) => Shape::indirect(step.reads[1], off, THREADS),
+        None => Shape::grid((across, p.tiles), THREADS),
+    };
     vec![Launch { args, shape }]
 }
 
@@ -316,11 +354,12 @@ fn pick_prep_launches(p: &PickA8Prep, step: &Step) -> Vec<Launch> {
     source = Source::metal(self.text, prep_entry(self.k, self.mode)),
     launches = prep_launches,
     load = prep_load,
-    load_key = tessera_lower::load_key((self.m, self.k, self.mode)),
+    load_key = tessera_lower::load_key((self.m, self.k, self.pad, self.mode)),
 )]
 pub struct A8Prep {
     pub m: usize,
     pub k: usize,
+    pub pad: usize,
     pub mode: u32,
     /// The library text that holds `A8_METAL`.
     pub text: &'static str,
@@ -344,8 +383,8 @@ fn prep_entry(k: usize, mode: u32) -> &'static str {
     }
 }
 
-fn prep_grid(m: usize, k: usize, mode: u32) -> (usize, usize) {
-    let rows = m.next_multiple_of(ROWS);
+fn prep_grid(m: usize, k: usize, mode: u32, pad: usize) -> (usize, usize) {
+    let rows = m.next_multiple_of(pad.max(1));
     let kb = k / BLOCK;
     if mode == 2 {
         (kb, rows.div_ceil(8))
@@ -366,8 +405,8 @@ fn prep_grid(m: usize, k: usize, mode: u32) -> (usize, usize) {
 
 fn prep_load(p: &A8Prep, _: usize) -> Option<Load> {
     let kb = p.k / BLOCK;
-    let passes = if p.mode == 1 && kb > 16 { 2.0 } else { 1.0 };
-    let (across, down) = prep_grid(p.m, p.k, p.mode);
+    let passes = if p.mode == 1 && kb > 56 { 2.0 } else { 1.0 };
+    let (across, down) = prep_grid(p.m, p.k, p.mode, p.pad);
     let trips = if p.mode == 2 {
         1.0
     } else {
@@ -378,20 +417,21 @@ fn prep_load(p: &A8Prep, _: usize) -> Option<Load> {
         group: THREADS,
         trips,
         reads: vec![(4 * p.m * p.k) as f64 * passes, (4 * p.k) as f64 * passes],
-        written: (4 * prep_words(p.m, p.k, p.mode)) as f64,
+        written: (4 * prep_words(p.m, p.k, p.mode, p.pad)) as f64,
         flight: 512.0,
         ..Load::default()
     })
 }
 
 fn prep_launches(p: &A8Prep, step: &Step) -> Vec<Launch> {
-    let (across, down) = prep_grid(p.m, p.k, p.mode);
+    let (across, down) = prep_grid(p.m, p.k, p.mode, p.pad);
     let args = vec![
         step.read(0),
         step.read(1),
         step.out(),
         Arg::count(p.m),
         Arg::count(p.k),
+        Arg::count(p.pad),
     ];
     let shape = Shape::Grid {
         across,

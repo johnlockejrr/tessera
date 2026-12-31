@@ -34,7 +34,7 @@ pub struct Seq {
     fed: usize,
     /// Prompt tokens already cached when this sequence was admitted.
     start_pos: usize,
-    /// Prompt length in tokens, before any generated tokens.
+    /// Prompt length in tokens, plus tokens forced at admission.
     prompt_len: usize,
     /// End of the prompt or of history replayed after pauses.
     refeed: usize,
@@ -107,7 +107,8 @@ impl Seq {
 
     /// Whether this sequence still needs prompt logprob scoring.
     pub(crate) fn scoring_prompt(&self) -> bool {
-        self.request.prompt_logprobs.is_some() && self.fed < self.prompt_len && self.made == 0
+        let forced = self.prompt_len - self.request.tokens.len();
+        self.request.prompt_logprobs.is_some() && self.fed < self.prompt_len && self.made == forced
     }
 
     /// Counts `n` tokens fed. `target` gives the token after them.
@@ -444,11 +445,11 @@ impl<'a, H: Host> Batch<'a, H> {
                 .with_visual_reuse(self.engine.rank().is_none());
             let q = (self.kept.as_mut(), &mut self.free, &self.waiting, 0);
             let cuts = &mut self.coalesce_cuts;
-            let (r, need) = pick_waiting(q, &ls, cuts, cfg, !st || exact, |_, _| true);
-            if r.is_some() || need == 0 || !pregrow {
+            let (r, (soft, hard)) = pick_waiting(q, &ls, cuts, cfg, !st || exact, |_, _| true);
+            if r.is_some() || soft == 0 || !pregrow {
                 return Ok(r);
             }
-            self.best_effort_grow(need)?;
+            self.best_effort_admit(soft, hard)?;
         }
         Ok(None)
     }
@@ -491,12 +492,17 @@ impl<'a, H: Host> Batch<'a, H> {
                 front.request.prompt_logprobs.is_some(),
                 front.request.steering.namespace,
             );
-            if let Some(n) = self
+            if let Some(soft) = self
                 .kept
                 .as_ref()
                 .and_then(|k| k.grow_needed_for_admit(len))
             {
-                self.best_effort_grow(n)?;
+                let hard = self
+                    .kept
+                    .as_ref()
+                    .and_then(|k| k.admit_hard_grow(len))
+                    .unwrap_or(0);
+                self.best_effort_admit(soft, hard)?;
             }
             let exact = self.exact_reuse();
             let limit = if (self.engine.stateful() && !exact) || has_vis || prompt_lp {

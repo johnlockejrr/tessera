@@ -2,7 +2,7 @@
 
 use crate::dense_aux::try_swiglu_sk;
 pub(crate) use crate::dense_aux::{MetalReduce, MetalTurnIn};
-use crate::fast_tx::use_k4_sg;
+use crate::fast_tx::{sc_bn, sc_pipe_entry, sc_threads, sg_bn, sg_mode, sg_mult};
 use crate::site::{GatedAct, MetalSite, find_gated, find_site, io, turn_in_reads};
 use crate::trellis_metal::{EPI_BIAS, EPI_GELU_TANH, EPI_MUL, GUESS, LACKS, fixed};
 use crate::trellis_tensor::{
@@ -21,7 +21,7 @@ tessera_lower::knob_table! {
     kernel "trellis_metal" as TrellisTune;
     splits, knob 1..=16, unset;
     split_max_rows = 8, knob 1..=8;
-    split_goal, knob 1..=1024, dynamic;
+    split_goal, knob 1..=4096, dynamic;
     split_cap = 12, knob 1..=16;
     split_min_blocks = 3, knob 1..=16;
     inline_in = 1, knob 0..=1;
@@ -35,7 +35,7 @@ tessera_lower::knob_table! {
     tx_min_rows = 4, chip "applegpu_g17d";
     tx_tile_goal = 64, knob 1..=512;
     tx_tile_goal = 32, chip "applegpu_g17d";
-    tx_split_goal, knob 1..=1024, dynamic;
+    tx_split_goal, knob 1..=4096, dynamic;
     tx_split_max_rows = 32, knob 1..=256;
     tx_split_max_rows = 64, chip "applegpu_g17d";
     tx_split_min_blocks = 2, knob 1..=16;
@@ -44,14 +44,21 @@ tessera_lower::knob_table! {
     tx_deq_min_rows = 512, chip "applegpu_g17d";
     a8_scale = 0, knob 0..=1;
     a8_min_rows = 0, knob 0..=65536;
+    a8_deq_min_rows = 0, knob 0..=65536;
+    a8_split_rows = 0, knob 0..=1024;
     tx_mode = 0, knob 0..=6;
     geglu = 1, knob 0..=1;
     geglu_chain_tgs = 1024, knob 1..=8192;
     swiglu_chain = 1, knob 0..=1;
-    k4_sg = 0, knob 0..=1;
+    k3_sg = 0, knob 0..=1;
+    k3_sg = 1, chip "applegpu_g17d";
+    k4_sg = 0, knob 0..=7;
     k4_sg = 1, chip "applegpu_g17d";
     swiglu_gu_fuse = 0, knob 0..=1;
     swiglu_gu_fuse = 1, chip "applegpu_g17d";
+    swiglu_sc_rows = 0, knob 0..=8;
+    swiglu_sc_rows = 8, chip "applegpu_g17d";
+    swiglu_sc_bn = 0, knob 0..=3;
 }
 
 fn trim_splits(ibs: usize, mut s: usize) -> usize {
@@ -61,20 +68,29 @@ fn trim_splits(ibs: usize, mut s: usize) -> usize {
     s
 }
 
-fn dense_split_goal(tune: TrellisTune<'_>, tree: &Tree) -> usize {
+fn dense_split_goal(tune: TrellisTune<'_>, tree: &Tree, mult: usize) -> usize {
     let base = if tree.chip == "applegpu_g14s" {
         936
     } else {
         320
     };
-    tune.split_goal(|| crate::g17_goal(tree, 6, base))
+    tune.split_goal(|| crate::g17_goal(tree, mult, base))
 }
 
 pub(crate) fn dense_tx_split_goal(tune: TrellisTune<'_>, tree: &Tree) -> usize {
-    tune.tx_split_goal(|| crate::g17_goal(tree, 4, 1))
+    let mult = if tune.k4_sg() == 7 { 8 } else { 4 };
+    tune.tx_split_goal(|| crate::g17_goal(tree, mult, 1))
 }
 
-pub(crate) fn split_k(tune: TrellisTune<'_>, tree: &Tree, m: usize, n: usize, k: usize) -> usize {
+pub(crate) fn split_k_goal(
+    tune: TrellisTune<'_>,
+    tree: &Tree,
+    m: usize,
+    n: usize,
+    k: usize,
+    grid_mult: usize,
+    sg_goal: Option<usize>,
+) -> usize {
     let ibs = k / BLOCK;
     if ibs <= 1 {
         return 1;
@@ -83,9 +99,14 @@ pub(crate) fn split_k(tune: TrellisTune<'_>, tree: &Tree, m: usize, n: usize, k:
         if let Some(s) = tune.splits() {
             return s.min(ibs);
         }
-        let goal = dense_split_goal(tune, tree);
+        let mult = if grid_mult > 1 { 4 } else { 6 };
+        let goal = sg_goal.map_or_else(
+            || dense_split_goal(tune, tree, mult),
+            |g| tune.split_goal(|| g),
+        );
         let cap = tune.split_cap().min((ibs / tune.split_min_blocks()).max(1));
-        let s = goal.div_ceil(n / BLOCK).clamp(1, cap).min(ibs);
+        let base = (n / BLOCK) * grid_mult.max(1);
+        let s = goal.div_ceil(base.max(1)).clamp(1, cap).min(ibs);
         return trim_splits(ibs, s);
     }
     // Prefill split-K when the tile grid underfills GPU cores.
@@ -105,6 +126,44 @@ pub(crate) fn split_k(tune: TrellisTune<'_>, tree: &Tree, m: usize, n: usize, k:
         }
     }
     1
+}
+
+pub(crate) fn split_k_scaled(
+    tune: TrellisTune<'_>,
+    tree: &Tree,
+    m: usize,
+    n: usize,
+    k: usize,
+    grid_mult: usize,
+) -> usize {
+    split_k_goal(tune, tree, m, n, k, grid_mult, None)
+}
+
+pub(crate) fn split_k(tune: TrellisTune<'_>, tree: &Tree, m: usize, n: usize, k: usize) -> usize {
+    split_k_scaled(tune, tree, m, n, k, 1)
+}
+
+pub(crate) fn a8_split_k(
+    tune: TrellisTune<'_>,
+    goal: usize,
+    m: usize,
+    n: usize,
+    k: usize,
+    bm: usize,
+) -> usize {
+    let ibs = k / BLOCK;
+    if bm == 0 || ibs <= 1 || m > tune.a8_split_rows() || k < tune.pf_split_min_k() {
+        return 1;
+    }
+    let base = (n / BLOCK) * m.div_ceil(bm);
+    if base == 0 || base >= goal {
+        return 1;
+    }
+    let cap = tune
+        .split_cap()
+        .min((ibs / tune.tx_split_min_blocks()).max(1));
+    let s = (goal / base).clamp(1, cap).min(ibs);
+    trim_splits(ibs, s)
 }
 
 pub(crate) fn tx_split_k_scaled(
@@ -129,17 +188,6 @@ pub(crate) fn tx_split_k_scaled(
         .min((ibs / tune.tx_split_min_blocks()).max(1));
     let s = goal.div_ceil(base).clamp(1, cap).min(ibs);
     trim_splits(ibs, s)
-}
-
-pub(crate) fn tx_split_k(
-    tune: TrellisTune<'_>,
-    goal: usize,
-    m: usize,
-    n: usize,
-    k: usize,
-    bm: usize,
-) -> usize {
-    tx_split_k_scaled(tune, goal, m, n, k, bm, 1)
 }
 
 fn tile_rows(m: usize, n: usize, mid_rows: usize, pf32_max_rows: usize, tile_goal: usize) -> usize {
@@ -174,30 +222,30 @@ const DENSE: &[(u32, u32, [&str; 11])] = dense_sets![
 ];
 const DENSE_GEN: [&str; 11] = dense_set!("gen", "any");
 const DENSE_M1F: [&str; 11] = dense_set!("m1f", "any");
-const PMUL_SK: &[(u32, [[&str; 4]; 2])] = &[
+const PMUL_SK: &[(u32, [&[&str]; 2])] = &[
     (
         6,
         [
-            names!(["tm_pmul1xf16_k3_"] "d1_sk" "d2_sk" "d3_sk" "d4_sk"),
-            names!(["tm_pmul1xf16_k3_"] "d1_ni" "d2_ni" "d3_ni" "d4_ni"),
+            &names!(["tm_pmul1xf16_k3_"] "d1_sk" "d2_sk" "d3_sk" "d4_sk"),
+            &names!(["tm_pmul1xf16_k3_"] "d1_ni" "d2_ni" "d3_ni" "d4_ni"),
         ],
     ),
     (
         8,
         [
-            names!(["tm_pmul1xf16_k4_"] "d1_sk" "d2_sk" "d3_sk" "d4_sk"),
-            names!(["tm_pmul1xf16_k4_"] "d1_ni" "d2_ni" "d3_ni" "d4_ni"),
+            &names!(["tm_pmul1xf16_k4_"] "d1_sk" "d2_sk" "d3_sk" "d4_sk" "d5_sk" "d6_sk" "d7_sk" "d8_sk"),
+            &names!(["tm_pmul1xf16_k4_"] "d1_ni" "d2_ni" "d3_ni" "d4_ni" "d5_ni" "d6_ni" "d7_ni" "d8_ni"),
         ],
     ),
 ];
 
 fn split_only_entry(t: &TrellisMetal) -> Option<&'static str> {
     let m = t.shape[0];
-    if m == 0 || m > 4 || t.splits <= 1 || t.turned_out || t.epi != 0 || t.y_bf16 || t.book != 3 {
+    if m == 0 || m > 8 || t.splits <= 1 || t.turned_out || t.epi != 0 || t.y_bf16 || t.book != 3 {
         return None;
     }
     let (_, pair) = PMUL_SK.iter().find(|&&(k2, _)| k2 == t.bits)?;
-    Some(pair[usize::from(!t.inline_in)][m - 1])
+    pair[usize::from(!t.inline_in)].get(m - 1).copied()
 }
 
 pub(crate) fn uses_inline(t: &TrellisMetal) -> bool {
@@ -233,6 +281,9 @@ fn entry(t: &TrellisMetal) -> &'static str {
     } else {
         DENSE_GEN
     };
+    if t.sc_bn != 0 && m > 0 && m <= 8 && t.book == 3 && t.bits == 8 {
+        return sc_pipe_entry(t.sc_bn as usize, m, false);
+    }
     if let Some(sk) = split_only_entry(t) {
         return sk;
     }
@@ -270,9 +321,18 @@ fn entry(t: &TrellisMetal) -> &'static str {
 
 fn smem_bytes(t: &TrellisMetal) -> usize {
     let [m, n, _] = t.shape;
+    if t.sc_bn != 0 {
+        return 0;
+    }
     if m <= 8 {
-        if split_only_entry(t).is_some() && !t.inline_in {
-            return 0;
+        if split_only_entry(t).is_some() {
+            return if !t.inline_in {
+                0
+            } else if m >= 5 {
+                8 * 128 * 4
+            } else {
+                4 * 128 * 4
+            };
         }
         let base = if uses_inline(t) { 4 } else { m.min(4) } * 128 * 4;
         base + usize::from(t.book == 1 && m == 8) * 2048
@@ -293,11 +353,14 @@ fn metal_needs(t: &TrellisMetal) -> Needs {
                 if t.deq {
                     TX_THREADS
                 } else {
-                    dense_tx_threads(t.book, t.bits, t.a8, t.tx_mode)
+                    dense_tx_threads(t.book, t.bits, t.a8, t.tx_mode, t.tx_sg)
                 },
-                tx_smem(t.book, t.bits, t.a8, t.tx, t.deq, t.k4_sg, t.tx_mode),
+                tx_smem(t.book, t.bits, t.a8, t.tx, t.deq, t.tx_sg, t.tx_mode),
             )
         };
+    }
+    if t.sc_bn != 0 {
+        return Needs::metal(sc_threads(t.sc_bn as usize), 0);
     }
     Needs {
         tile: t.shape[0] > 8,
@@ -307,11 +370,20 @@ fn metal_needs(t: &TrellisMetal) -> Needs {
 
 fn dense_name(t: &TrellisMetal) -> &'static str {
     let base = match (t.tx > 0, t.turned_in || t.turned_out) {
+        _ if t.tx > 0 && t.a8 != 0 && t.deq => "trellis_turned_a8_deq",
         _ if t.tx > 0 && t.a8 != 0 => "trellis_turned_a8",
         (true, true) if t.deq => "trellis_turned_deq",
         (true, false) if t.deq => "trellis_metal_deq",
+        (true, _) if t.tx_sg == 2 => "trellis_metal_tx64",
+        (true, _) if t.tx_sg == 3 => "trellis_metal_tx32",
+        (true, _) if t.tx_sg == 4 => "trellis_metal_tx16",
+        (true, _) if t.tx_sg == 5 => "trellis_metal_tx32c",
+        (true, _) if t.tx_sg == 6 => "trellis_metal_tx16c",
         (true, true) => "trellis_turned_tx",
         (true, false) => "trellis_metal_tx",
+        (false, _) if t.sc_bn == 1 => "trellis_metal_p64",
+        (false, _) if t.sc_bn == 2 => "trellis_metal_p32",
+        (false, _) if t.sc_bn == 3 => "trellis_metal_p16",
         (false, true) => "trellis_turned",
         (false, false) => "trellis_metal",
     };
@@ -336,7 +408,7 @@ fn dense_name(t: &TrellisMetal) -> &'static str {
             self.tx,
             self.a8,
             self.deq,
-            self.k4_sg,
+            self.tx_sg,
             self.tx_mode,
         )
     } else {
@@ -370,7 +442,9 @@ pub(crate) struct TrellisMetal {
     /// Int8 activation mode of the tensor-op way, 0 when off.
     pub(crate) a8: u32,
     pub(crate) deq: bool,
-    pub(crate) k4_sg: bool,
+    pub(crate) tx_sg: u8,
+    pub(crate) sc_bn: u8,
+    pub(crate) partial_out: bool,
     pub(crate) epi: u32,
     pub(crate) form: &'static dyn Stored,
 }
@@ -407,8 +481,9 @@ fn dense_load_key(t: &TrellisMetal) -> u64 {
             t.rot_out,
             t.tx_split,
             t.deq,
-            t.k4_sg,
+            t.partial_out,
         ],
+        [t.tx_sg, t.sc_bn],
         [t.x_bf16, t.y_bf16, t.bias_bf16],
         t.form.name(),
     ))
@@ -433,13 +508,22 @@ fn dense_bm(t: &TrellisMetal) -> usize {
 fn load(t: &TrellisMetal, _: usize) -> Option<Load> {
     let [m, n, k] = t.shape;
     let bm = dense_bm(t);
+    let bn = if t.tx > 0 && t.tx_sg >= 2 {
+        sg_bn(t.tx_sg)
+    } else if t.sc_bn != 0 {
+        sc_bn(t.sc_bn as usize)
+    } else {
+        BLOCK
+    };
     let th = if t.tx > 0 {
-        dense_tx_threads(t.book, t.bits, t.a8, t.tx_mode)
+        dense_tx_threads(t.book, t.bits, t.a8, t.tx_mode, t.tx_sg)
+    } else if t.sc_bn != 0 {
+        sc_threads(t.sc_bn as usize)
     } else {
         THREADS
     };
     let down = m.div_ceil(bm);
-    let groups = (n / BLOCK) * t.splits * down;
+    let groups = (n / bn) * t.splits * down;
     let x_bytes = if t.tx > 0 {
         tx_in_bytes(m, k, t.tx, t.a8)
     } else if t.half_in || t.x_bf16 || (m <= 8 && !uses_inline(t)) {
@@ -448,7 +532,7 @@ fn load(t: &TrellisMetal, _: usize) -> Option<Load> {
         4 * m * k
     };
     let w_bytes = if t.deq {
-        2 * n * k
+        (if t.a8 != 0 { 1 } else { 2 }) * n * k
     } else {
         t.form.bytes(n * k)
     };
@@ -479,7 +563,7 @@ fn load(t: &TrellisMetal, _: usize) -> Option<Load> {
     let flops = 2.0 * (down * bm * n * k) as f64 / (load.threads as f64 * load.trips);
     if t.tx > 0 {
         load.trip.tensor_flops = flops;
-        if t.k4_sg {
+        if t.tx_sg != 0 {
             load.flight = 2048.0;
         } else if m <= t.mid_rows && t.tx_split && !t.deq {
             // Legacy unpipelined tile writes and reads 128x128 weights.
@@ -499,17 +583,24 @@ fn load(t: &TrellisMetal, _: usize) -> Option<Load> {
 
 fn launches(t: &TrellisMetal, step: &Step) -> Vec<Launch> {
     let [m, n, k] = t.shape;
+    let bn = if t.tx > 0 && t.tx_sg >= 2 {
+        sg_bn(t.tx_sg)
+    } else if t.sc_bn != 0 {
+        sc_bn(t.sc_bn as usize)
+    } else {
+        BLOCK
+    };
+    let th = if t.tx > 0 {
+        dense_tx_threads(t.book, t.bits, t.a8, t.tx_mode, t.tx_sg)
+    } else if t.sc_bn != 0 {
+        sc_threads(t.sc_bn as usize)
+    } else {
+        THREADS
+    };
     let shape = if t.deq {
         Shape::grid((m.div_ceil(128) * (n / BLOCK), t.splits), TX_THREADS)
     } else {
-        Shape::grid(
-            ((n / BLOCK) * t.splits, m.div_ceil(dense_bm(t))),
-            if t.tx > 0 {
-                dense_tx_threads(t.book, t.bits, t.a8, t.tx_mode)
-            } else {
-                THREADS
-            },
-        )
+        Shape::grid(((n / bn) * t.splits, m.div_ceil(dense_bm(t))), th)
     };
     let mut next = 2;
     let mut take = |on| {
@@ -533,7 +624,8 @@ fn launches(t: &TrellisMetal, step: &Step) -> Vec<Launch> {
         | (usize::from(t.x_bf16) << 8)
         | (usize::from(t.y_bf16 && t.splits == 1) << 9)
         | (usize::from(t.bias_bf16 && t.splits == 1) << 10)
-        | (usize::from(t.splits == 1 && (t.epi & EPI_MUL) != 0) << 11);
+        | (usize::from(t.splits == 1 && (t.epi & EPI_MUL) != 0) << 11)
+        | (usize::from(t.partial_out) << 12);
     let mut args = vec![step.read(0), step.read(1), suh, svh, step.out()];
     args.extend([m, n, k, t.splits].map(Arg::count));
     args.extend([Arg::value(&t.bits), Arg::value(&t.book)]);
@@ -566,7 +658,9 @@ impl TrellisMetal {
             tx_split: false,
             a8: 0,
             deq: false,
-            k4_sg: false,
+            tx_sg: 0,
+            sc_bn: 0,
+            partial_out: false,
             epi: s.epi,
             form: s.form,
         }
@@ -634,7 +728,7 @@ struct TxPlan {
     splits: usize,
     goal: usize,
     deq: bool,
-    k4_sg: bool,
+    tx_sg: u8,
 }
 
 fn build_drafts(
@@ -697,17 +791,19 @@ fn build_drafts(
         };
         out.push(tx_rows(t.turn_in(false, tx_plan.bm, tx_fl), tx_in, t.a8));
         let (w_read, mm_idx) = if tx_plan.deq {
-            out.push(deq_draft(n, k, t.bits, t.form, w).choice(1));
+            out.push(deq_draft(n, k, t.bits, t.a8 != 0, t.form, w).choice(1));
             (Read::Draft(1), 2)
         } else {
             (Read::Node(w), 1)
         };
-        if tx_plan.splits > 1 && t.a8 == 0 {
+        let need_red = tx_plan.splits > 1 || (tx_plan.tx_sg >= 2 && (t.turned_out || t.scale_out));
+        if need_red && (t.a8 == 0 || (t.a8 == 1 && !tx_plan.deq)) {
             let tx_mm = TrellisMetal {
                 tx: tx_plan.bm,
                 deq: tx_plan.deq,
-                k4_sg: tx_plan.k4_sg,
+                tx_sg: tx_plan.tx_sg,
                 splits: tx_plan.splits,
+                partial_out: true,
                 ..t.partial(true)
             };
             let tx_red = TrellisMetal {
@@ -723,7 +819,7 @@ fn build_drafts(
             let tx_mm = TrellisMetal {
                 tx: tx_plan.bm,
                 deq: tx_plan.deq,
-                k4_sg: tx_plan.k4_sg,
+                tx_sg: tx_plan.tx_sg,
                 splits: 1,
                 ..t.after_turn(true)
             };
@@ -750,11 +846,13 @@ fn dense_drafts(tree: &Tree, s: MetalSite) -> Vec<Draft> {
     let on = [usize::from(a8_on), tune.a8_scale()];
     let a8 = tessera_metal_trellis_a8::mode(on, [s.bits, s.book], turned, k);
     let tx_deq = use_tx_deq(m, s.book, s.bits, tune, a8);
-    let tx_k4_sg = use_k4_sg(m, s.book, s.bits, tune, a8, tx_deq);
+    let tx_sg = sg_mode(m, s.book, s.bits, tune, a8, tx_deq);
     let tx_bm = dense_tx_bm(m, n, s.book, s.bits, tune, a8);
     let tx_goal = dense_tx_split_goal(tune, tree);
     let tx_splits = if a8 == 0 {
-        tx_split_k(tune, tx_goal, m, n, k, tx_bm)
+        tx_split_k_scaled(tune, tx_goal, m, n, k, tx_bm, sg_mult(tx_sg))
+    } else if a8 == 1 && !tx_deq {
+        a8_split_k(tune, tx_goal, m, n, k, tx_bm)
     } else {
         1
     };
@@ -772,7 +870,7 @@ fn dense_drafts(tree: &Tree, s: MetalSite) -> Vec<Draft> {
             splits: tx_splits,
             goal: tx_goal,
             deq: tx_deq,
-            k4_sg: tx_k4_sg,
+            tx_sg,
         },
         s.xw,
         s.turn,

@@ -378,3 +378,78 @@ fn attn_metal_bf16_io() {
         }
     }
 }
+
+#[test]
+fn attn_ring_m5() {
+    let pins = Pins::default().kept(BF16_FORM).activations(BF16_FORM);
+    let ok =
+        |p: &Plan, w| has(p, w) && !has(p, "listed_split") && !has(p, "widen") && !has(p, "narrow");
+    let mut m5 = apple("applegpu_g17d", "Apple M5 Ultra", 80, 1228e9);
+    (m5.limits.msl_bfloat, m5.limits.tensor_ops) = (true, true);
+    let d_m5 = Device::guess(&host()).on(m5).pinned(pins.clone());
+    let g_swa = swa(gqa_io([32, 2, 128], 8192, true, true), 2047);
+    let sz16 = |r| [(Seqs, 16), (Rows, r), (Context, 8192), (Segments, 1)];
+    let pf129 = ["attn_metal:prefill_min_rows=129"];
+    for (r, sp, wk, we) in [
+        (1u64, &[][..], "attn_metal_dec", "am_dec_m128_bf16"),
+        (2, &[], "attn_metal_dec", "am_dec_m128_bf16"),
+        (4, &[], "attn_metal_dec", "am_dec_m128_bf16"),
+        (16, &[], "attn_metal_dec", "am_dec_m128_bf16"),
+        (64, &[], "attn_metal_pf", "am_pf_g16_bf16"),
+        (96, &pf129[..], "attn_metal_dec", "am_dec_m128_bf16"),
+    ] {
+        let p = lower(&g_swa, 0, &sz16(r), &tuned(&d_m5, sp)).unwrap();
+        assert!(ok(&p, wk) && entries(&p, |x| x == "attn_metal").first() == Some(&we));
+    }
+    let d_m4 = dev("applegpu_g16s", BF16_FORM, true, &[]).pinned(pins.clone());
+    for (r, w) in [(16u64, "sunk_dec_metal"), (64, "flash_sunk_metal")] {
+        assert!(has(&lower(&g_swa, 0, &sz16(r), &d_m4).unwrap(), w));
+    }
+    let Some(settings) = metal() else { return };
+    let base = Device::guess(&settings).pinned(pins);
+    if !base.platform.limits.tensor_ops {
+        return;
+    }
+    let (mut draws, g) = (Noise(521), swa(gqa_io([32, 2, 128], 512, true, true), 255));
+    let (mut store, mut runner) = (Store::default(), None);
+    let (s1, s2) = (["attn_metal:splits=1"], ["attn_metal:splits=2"]);
+    let (dm, pf) = ("am_dec_m128_bf16", "am_pf_g16_bf16");
+    let sp96 = ["attn_metal:prefill_min_rows=129", "attn_metal:splits=2"];
+    for (segs, sp, wk, we) in [
+        (&[(0u32, 0u32, 260u32)][..], &[][..], "attn_metal_pf", pf),
+        (&[(0, 260, 1)][..], &s1[..], "attn_metal_dec", dm),
+        (&[(0, 261, 1)][..], &s2[..], ATTN, dm),
+        (&[(0, 262, 16)][..], &s2[..], ATTN, dm),
+        (&[(0, 278, 2), (1, 0, 2)][..], &s2[..], ATTN, dm),
+        (&[(0, 280, 48), (1, 2, 48)][..], &sp96[..], ATTN, dm),
+    ] {
+        let (ins, sizes) = gqa_step(&mut draws, segs, [32, 2, 128], 2);
+        let want = run_kept(&g, &[], &mut store, 0, &ins).unwrap();
+        let plan = lower(&g, 0, &sizes, &tuned(&base, sp)).unwrap();
+        assert!(ok(&plan, wk) && entries(&plan, |x| x == "attn_metal").first() == Some(&we));
+        let got = advance(&mut runner, plan, &settings, None, &ins).remove(0);
+        let f = got.floats().unwrap();
+        assert!(
+            f.iter().all(|v| v.is_finite()) && max_abs_diff(f, want[0].floats().unwrap()) < 5e-2
+        );
+    }
+    // Paged16 GQA-16 prefill with ragged multi-slot and non-16 tail.
+    let mut pdev = base.clone();
+    pdev.kept = &kept::PAGED16;
+    let gp = gqa_io([32, 2, 128], 256, true, true);
+    let (mut pstore, mut prunner) = (Store::default(), None);
+    for segs in [
+        &[(0u32, 0u32, 45u32), (1, 0, 37)][..],
+        &[(0, 45, 35), (1, 37, 29)][..],
+    ] {
+        let (ins, sizes) = gqa_step(&mut draws, segs, [32, 2, 128], 2);
+        let want = run_kept(&gp, &[], &mut pstore, 0, &ins).unwrap();
+        let plan = lower(&gp, 0, &sizes, &pdev).unwrap();
+        assert!(ok(&plan, "attn_metal_pf") && entries(&plan, |x| x == "attn_metal") == [pf]);
+        let got = advance(&mut prunner, plan, &settings, None, &ins).remove(0);
+        let f = got.floats().unwrap();
+        assert!(
+            f.iter().all(|v| v.is_finite()) && max_abs_diff(f, want[0].floats().unwrap()) < 5e-2
+        );
+    }
+}

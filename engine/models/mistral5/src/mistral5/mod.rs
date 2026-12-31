@@ -4,16 +4,19 @@
 mod mistral5_test;
 mod mtp;
 mod parts;
+pub mod vision;
+#[cfg(test)]
+mod vision_test;
 
 pub use mtp::{mtp_config, mtp_stepper, mtp_stepper_host_embed, mtp_tap_layer};
 pub use parts::{Block, FfnBlock, Mixer, Moe, RotatedMoe, Routed, WideReadout};
 use parts::{GdpStep, MqaStep, declare_block, gdp_cache, wide_init};
 use tessera_models_core::shared::entries::{compact_kv_entry, tree_verify_entry};
-use tessera_models_core::shared::{Stack, Steps, TapSink, part, port, rows};
+use tessera_models_core::shared::{Stack, Steps, TapSink, part, port, rows, step_ports_vis};
 use tessera_trace::DimName::*;
 use tessera_trace::{
     Composite, DType, Dim, DimExpr, DimName, Embed, EntryKind, Graph, Kept, Linear, Model, Norm,
-    PathSeg, Role, Size, Tensor, TensorType, pick, step_ports_with, tokens,
+    PathSeg, Role, Size, Tensor, TensorType, pick, tokens,
 };
 
 pub(super) const STREAMS: DimName = DimName::named("Streams");
@@ -32,6 +35,8 @@ pub(super) const INDEX_DIM: DimName = DimName::named("IndexDim");
 pub(super) const INDEX_KEEP: DimName = DimName::named("IndexKeep");
 /// Active vocabulary prefix for headless MTP unembed.
 const DRAFT_VOCAB: DimName = DimName::named("DraftVocab");
+/// Tap offset base matching DFlash `tap_mode = "readout"`.
+pub const READOUT_TAP_BASE: u64 = 4001;
 
 /// Nano 95B hybrid sublayer pattern.
 const NANO_PATTERN: &str =
@@ -172,6 +177,7 @@ pub struct Config {
     pub blocks: Vec<BlockSpec>,
     pub eps: f32,
     pub tree_verify: bool,
+    pub multimodal: bool,
 }
 
 impl Config {
@@ -214,6 +220,7 @@ impl Config {
             blocks,
             eps: 1e-5,
             tree_verify: false,
+            multimodal: false,
         }
     }
 
@@ -272,6 +279,13 @@ impl Config {
             blocks,
             ..base
         }
+    }
+
+    /// Total sublayers in the hybrid pattern (`mixer_sub` + `ffn_sub`).
+    pub fn sublayers(&self) -> u64 {
+        self.blocks
+            .last()
+            .map_or(0, |b| b.ffn_sub.unwrap_or(b.mixer_sub) as u64 + 1)
     }
 
     pub fn dims(&self) -> Vec<Dim> {
@@ -355,10 +369,16 @@ impl Pass<'_> {
         lead.into_iter().chain(rest).collect()
     }
 
-    fn run_block<R: Routed>(&self, l: usize, blk: &Block<R>, streams: &Tensor) -> Tensor {
+    fn run_block<R: Routed>(
+        &self,
+        l: usize,
+        blk: &Block<R>,
+        streams: &Tensor,
+        want_taps: [bool; 2],
+    ) -> (Tensor, Option<Tensor>, Option<Tensor>) {
         let (m, c) = (self.m, self.c);
         let lead = self.lead([]);
-        let [next] = m.composite(Composite::Layer, || {
+        let body = || {
             let x_attn = blk
                 .attn_conn
                 .read(streams, &lead)
@@ -410,13 +430,16 @@ impl Pass<'_> {
                 }
             });
             let streams = blk.attn_conn.write(streams, &y_attn, &lead, c.max_forget);
-            let streams = match &blk.ffn {
-                FfnBlock::None => streams,
+            let (streams, x_ffn) = match &blk.ffn {
+                FfnBlock::None => (streams, None),
                 FfnBlock::Dense { conn, norm, mlp } => {
                     let x_ffn = conn.read(&streams, &lead).rms_norm(norm, c.eps);
                     let [y_ffn] =
                         m.composite(Composite::Mlp, || [mlp.apply(&x_ffn, c.clamp_scale)]);
-                    conn.write(&streams, &y_ffn, &lead, c.max_forget)
+                    (
+                        conn.write(&streams, &y_ffn, &lead, c.max_forget),
+                        Some(x_ffn),
+                    )
                 }
                 FfnBlock::Moe { conn, norm, moe } => {
                     let x_ffn = conn.read(&streams, &lead).rms_norm(norm, c.eps);
@@ -424,12 +447,41 @@ impl Pass<'_> {
                     let rows = c.blocks[l].rows;
                     let [y_ffn] =
                         m.composite(Composite::Moe, || [moe.apply(m, c, &x_ffn, short, rows)]);
-                    conn.write(&streams, &y_ffn, &lead, c.max_forget)
+                    (
+                        conn.write(&streams, &y_ffn, &lead, c.max_forget),
+                        Some(x_ffn),
+                    )
                 }
             };
-            [streams]
-        });
-        next
+            (streams, x_attn, x_ffn)
+        };
+        match want_taps {
+            [false, false] => {
+                let [next] = m.composite(Composite::Layer, || [body().0]);
+                (next, None, None)
+            }
+            [true, false] => {
+                let [next, x_attn] = m.composite(Composite::Layer, || {
+                    let (next, x_attn, _) = body();
+                    [next, x_attn]
+                });
+                (next, Some(x_attn), None)
+            }
+            [false, true] => {
+                let [next, x_ffn] = m.composite(Composite::Layer, || {
+                    let (next, _, x_ffn) = body();
+                    [next, x_ffn.expect("ffn readout tap")]
+                });
+                (next, None, Some(x_ffn))
+            }
+            [true, true] => {
+                let [next, x_attn, x_ffn] = m.composite(Composite::Layer, || {
+                    let (next, x_attn, x_ffn) = body();
+                    [next, x_attn, x_ffn.expect("ffn readout tap")]
+                });
+                (next, Some(x_attn), Some(x_ffn))
+            }
+        }
     }
 
     fn logits_taps<R: Routed>(
@@ -437,18 +489,42 @@ impl Pass<'_> {
         w: &Mistral5<R>,
         tokens: &Tensor,
         ple: Option<&Tensor>,
+        visual: Option<(&Tensor, &Tensor)>,
         layers: &[u64],
     ) -> (Tensor, Option<Tensor>) {
         let (m, c) = (self.m, self.c);
         let lead = self.lead([]);
+        let axis = lead.len() as u32;
+        // A lone tap exports its node, so copy live activations.
+        let lone_copy = |x: &Tensor| match layers.len() {
+            1 => x.scale(1.0),
+            _ => x.clone(),
+        };
         let run = |tap: &mut dyn FnMut(u64, &Tensor)| -> Tensor {
-            let x = match ple {
+            let base = match ple {
                 Some(p) => p.clone(),
                 None => m.embed(tokens, w.embed.as_ref().expect("embed")),
             };
+            let x = match visual {
+                Some((embeds, mask)) => base.mul(&mask.expand(axis, Hidden)).add(embeds),
+                None => base,
+            };
             let mut streams = wide_init(&x, &lead);
             for (l, blk) in w.blocks.iter().enumerate() {
-                streams = self.run_block(l, blk, &streams);
+                let spec = c.blocks[l];
+                let mixer_tap = READOUT_TAP_BASE + spec.mixer_sub as u64;
+                let ffn_tap = spec.ffn_sub.map(|fs| READOUT_TAP_BASE + fs as u64);
+                let want_mixer = layers.contains(&mixer_tap);
+                let want_ffn = ffn_tap.is_some_and(|id| layers.contains(&id));
+                let (next, attn_in, ffn_in) =
+                    self.run_block(l, blk, &streams, [want_mixer, want_ffn]);
+                streams = next;
+                if let Some(t) = attn_in {
+                    tap(mixer_tap, &lone_copy(&t));
+                }
+                if let Some(t) = ffn_in {
+                    tap(ffn_tap.expect("ffn sublayer"), &lone_copy(&t));
+                }
                 let at = (l + 1) as u64;
                 if layers.contains(&at) {
                     let snap = w.readout.read(&streams, &lead);
@@ -457,6 +533,10 @@ impl Pass<'_> {
             }
             let out = w.readout.read(&streams, &lead).rms_norm(&w.norm, c.eps);
             tap(c.stack.layers + 1, &out);
+            let readout_final = READOUT_TAP_BASE + c.sublayers();
+            if layers.contains(&readout_final) {
+                tap(readout_final, &lone_copy(&out));
+            }
             out.matmul(&w.head)
         };
         if layers.is_empty() {
@@ -472,30 +552,34 @@ impl Pass<'_> {
     }
 }
 
-/// Forward pass: tokens and positions `[Seqs, Context]` to logits.
-pub fn forward<R: Routed>(
-    m: &Model,
-    c: &Config,
-    w: &Mistral5<R>,
-    tokens: &Tensor,
-    positions: &Tensor,
-) -> Tensor {
-    let pass = Pass {
-        m,
-        c,
-        positions,
-        step: None,
-        tree: None,
-    };
-    pass.logits_taps(w, tokens, None, &[]).0
-}
-
 /// Whole-sequence forward graph.
 pub fn program<R: Routed>(c: &Config) -> Graph {
     let m = Model::new(c.dims());
     let w = Mistral5::<R>::declare(&m, c);
-    let [toks, pos] = tokens(&m);
-    let out = forward(&m, c, &w, &toks, &pos);
+    let (toks, pos, vis) = if c.multimodal {
+        let [toks, pos, emb, mask] = m.entry(
+            EntryKind::Forward,
+            [
+                port(Role::Tokens, [Seqs, Context], DType::U32),
+                port(Role::Positions, [Seqs, Context], DType::U32),
+                port(Role::Visual, rows([Hidden.into()]), DType::F32),
+                port(Role::VisualMask, rows([1u64.into()]), DType::F32),
+            ],
+        );
+        (toks, pos, Some((emb, mask)))
+    } else {
+        let [toks, pos] = tokens(&m);
+        (toks, pos, None)
+    };
+    let pass = Pass {
+        m: &m,
+        c,
+        positions: &pos,
+        step: None,
+        tree: None,
+    };
+    let vis_ref = vis.as_ref().map(|(e, mk)| (e, mk));
+    let out = pass.logits_taps(&w, &toks, None, vis_ref, &[]).0;
     m.finish([(Role::Logits, &out)])
 }
 
@@ -525,7 +609,9 @@ fn build_step<R: Routed>(c: &Config, host_embed: bool) -> Graph {
     let w: Mistral5<R> = Mistral5::declare_with(&m, c, !host_embed);
     let masked = c.stack.steps == Steps::Masked;
     let ple_port = host_embed.then(|| port(Role::Ple, [Rows, Hidden], DType::F32));
-    let ([tok, pos, slots], ple, allowed) = step_ports_with(&m, masked, ple_port);
+    let ([tok, pos, slots], ple, vis_raw, allowed) =
+        step_ports_vis(&m, masked, ple_port, c.multimodal, false);
+    let visual = vis_raw.as_ref().map(|(_, e, mk)| (e, mk));
     let kv_ty = TensorType::new([Seqs, Context, KvHeads, HeadDim], DType::F32);
     let idx_ty = TensorType::new(rows([INDEX_DIM.into()]), DType::F32);
     let caches: Vec<BlockCache> = c
@@ -549,7 +635,7 @@ fn build_step<R: Routed>(c: &Config, host_embed: bool) -> Graph {
         step: Some((&slots, &caches)),
         tree: None,
     };
-    let (logits, taps) = pass.logits_taps(&w, &tok, ple.as_ref(), &c.stack.taps);
+    let (logits, taps) = pass.logits_taps(&w, &tok, ple.as_ref(), visual, &c.stack.taps);
     let mut g = pick(&m, &logits, allowed.as_ref(), taps.as_ref());
     if !c.stack.taps.is_empty() {
         let [h_in] = m.entry(
@@ -581,7 +667,7 @@ fn build_step<R: Routed>(c: &Config, host_embed: bool) -> Graph {
         step: Some((&tslot, &caches)),
         tree: Some((&trope, &tmeta, &tpar)),
     };
-    let (tlogits, ttaps) = tpass.logits_taps(&w, &ttok, tple.as_ref(), &c.stack.taps);
+    let (tlogits, ttaps) = tpass.logits_taps(&w, &ttok, tple.as_ref(), None, &c.stack.taps);
     let _ = pick(&m, &tlogits, tallowed.as_ref(), ttaps.as_ref());
     let mut kept = Vec::new();
     for cache in &caches {

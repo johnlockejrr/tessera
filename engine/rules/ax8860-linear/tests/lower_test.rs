@@ -1,101 +1,200 @@
-use ax_sim::{sim_conv_s4_lut_matmul, timing::Costs, timing::simulate};
-use ax_tinyc::{
-    DEFAULT_S4_LUT_FP8_E4M3,
-    asm::{parse, print, read_axmodel, write_axmodel},
-    compile::{Format, MatMul},
-};
+use ax_sim::timing::{Costs, simulate};
+use ax_tinyc::asm::{parse, write_axmodel};
+use ax_tinyc::compile::{Format, MatMul};
+use tessera_ax8860_axk::testutil::{Parity, bf16_pins, device};
 use tessera_ax8860_linear::{monokernel::*, pack::*, tiling::*};
-use tessera_gpukit::{backend::Backend, platform::Asked, platform::Platform};
-use tessera_graph::{Dim, DimName::Rows};
-use tessera_lower::{Device, Limits, Pins, Source, form, lower};
-use tessera_testkit::graphs::linear;
+use tessera_graph::{
+    DType, Dim, DimExpr, DimName::Rows, Entry, EntryKind, Graph, Node, NodeId, Op, Output, PathSeg,
+    Port, Role, TensorType, Weight,
+};
+use tessera_lower::{Backend, Pins, Source, form::BF16_FORM, form::named, lower};
+use tessera_testkit::graphs::{chain, dense};
+
+fn check(g: &Graph, pins: Pins, m: u64, rules: &[&str], lim: f64) {
+    let mut p = Parity::new(g, pins);
+    let x = p.inputs(&[(Rows, m)]);
+    assert!(p.step(&[(Rows, m)], &x, rules) < lim);
+}
+
+fn sim_cycles(form: &str, m: u64, k: u64, n: u64) -> f64 {
+    let g = chain(&[Dim::bounded(Rows, 64)], k, n, 1);
+    let dev = device(Pins::all(named(form).unwrap()).activations(BF16_FORM));
+    let plan = lower(&g, 0, &[(Rows, m)], &dev).unwrap();
+    let Source::Fixed { text, .. } = plan.steps[0].kernel.source() else {
+        panic!("expected fixed ax8860 kernel text");
+    };
+    let model = write_axmodel(&parse(text[Backend::Ax8860]).unwrap()).unwrap();
+    simulate(&model, &Costs::AX8860P).unwrap().total
+}
+
+fn matmul_graph(xs: &[u64], ws: &[u64], ys: &[u64], weight: bool) -> Graph {
+    let mut g = Graph::new(vec![Dim::bounded(Rows, 16)]);
+    let ty = |s: &[u64]| {
+        let d = s
+            .iter()
+            .map(|&n| if n == 0 { Rows.into() } else { n.into() });
+        TensorType::new(d.collect::<Vec<DimExpr>>(), DType::F32)
+    };
+    let (xt, wt, yt, role, numerics) = (ty(xs), ty(ws), ty(ys), Role::Logits, None);
+    let nd = |op, args, ty| Node {
+        op,
+        args,
+        ty,
+        numerics,
+    };
+    let port = |ty| Port { role, ty };
+    let mut inputs = vec![port(xt.clone())];
+    let w_op = if weight {
+        let (path, ty) = (vec![PathSeg::Field("w".into())], wt.clone());
+        g.weights.push(Weight { path, ty });
+        Op::Weight(0)
+    } else {
+        inputs.push(port(wt.clone()));
+        Op::Input { entry: 0, port: 1 }
+    };
+    g.nodes.extend([
+        nd(Op::Input { entry: 0, port: 0 }, vec![], xt),
+        nd(w_op, vec![], wt),
+        nd(Op::Matmul, vec![NodeId(0), NodeId(1)], yt),
+    ]);
+    let (node, kind) = (NodeId(2), EntryKind::Forward);
+    let outputs = vec![Output { role, node }];
+    g.entries.push(Entry {
+        kind,
+        inputs,
+        outputs,
+    });
+    g
+}
 
 #[test]
-fn simulates_w4a8_pipeline() {
-    let mut limits = Limits::assumed();
-    (limits.lanes, limits.group_threads) = (16, 1);
-    let asked = Asked {
-        backend: "ax8860",
-        arch: "neutron-v7".into(),
-        name: "AX8860P".into(),
-        driver: String::new(),
-        limits,
-        units: 4,
-        bandwidth: 215e9,
-        integrated: true,
-        memory: 88 << 30,
-    };
-    let dev = Device::default()
-        .on(Platform::new(asked))
-        .pinned(Pins::all(form::named("int4_g32").unwrap()));
-    let g = linear(&[Dim::bounded(Rows, 64)], 2048, 4096);
-    for m in [1u64, 64] {
-        let plan = lower(&g, 0, &[(Rows, m)], &dev).unwrap();
-        let step = plan
-            .steps
-            .iter()
-            .find(|s| s.kernel.entry().as_ref() == "ax8860_matmul_w4a8")
-            .unwrap();
-        let Source::Fixed { text, .. } = step.kernel.source() else {
-            panic!()
-        };
-        let asm = text[Backend::Ax8860];
-        let blob = write_axmodel(&parse(asm).unwrap()).unwrap();
-        let cycles = simulate(&blob, &Costs::AX8860P).unwrap().core_cycles;
-        assert!(asm.starts_with(".axasm 1\n") && cycles.len() == 4);
+fn bf16_kernels_multiply() {
+    for (m, k, n) in [(1, 2048, 1024), (5, 528, 400), (48, 8192, 144)] {
+        let g = chain(&[Dim::bounded(Rows, 64)], k, n, 1);
+        check(&g, bf16_pins(), m, &["ax8860_matmul"; 2], 4e-3);
     }
-    let x: Vec<f32> = (0..32).map(|i| (i as f32 - 16.0) * 0.05).collect();
-    let w: Vec<f32> = (0..128).map(|i| ((i % 19) as f32 - 9.0) * 0.1).collect();
-    let p = pack_w4_s4(&w, 4, 32).unwrap();
-    let ex: Vec<f32> = (0..4)
-        .map(|r| (0..32).map(|c| x[c] * w[r * 32 + c]).sum())
-        .collect();
-    let sc = [p.scale; 4];
-    let sim = sim_conv_s4_lut_matmul(&x, &p.bytes, &sc, 4, 32, 32, &DEFAULT_S4_LUT_FP8_E4M3);
-    assert!(sqnr_db(&w, &unpack_w4_s4(&p)) > 18.0 && sqnr_db(&ex, &sim) > 18.0);
-    assert_eq!(quant_s8(&x).unwrap().0.len(), 32);
-    assert_eq!(quant_lut4(&w, &NF4_CENTROIDS, 32).unwrap().1.len(), 4);
-    let (c2, tbl, _) = pack_code2(&w, 4, 32, [-3, -1, 1, 3]).unwrap();
-    let mm = MatMul {
+    for (m, n) in [(1, 4), (9, 8), (5, 12)] {
+        let g = dense(64, 256, n, 0);
+        check(&g, bf16_pins(), m, &["ax8860_matmul"], 4e-3);
+    }
+}
+
+#[test]
+fn bf16_large_head() {
+    // An output head with more than 512 MB of weights.
+    let head = dense(64, 2560, 151_936, 0);
+    assert!(lower(&head, 0, &[(Rows, 1)], &device(bf16_pins())).is_ok());
+}
+
+#[test]
+fn quant_kernels_multiply() {
+    assert!(named("nvfp4p").is_some() && named("w4a8p") == named("w4a8_g128p"));
+    let cg = chain(&[Dim::bounded(Rows, 64)], 2048, 512, 1);
+    for f in ["mxfp4p", "mxfp8p", "nvfp4p", "w4a8p"] {
+        let lim = if f == "w4a8p" { 2.5e-2 } else { 5e-3 };
+        let pins = Pins::all(named(f).unwrap()).activations(BF16_FORM);
+        for m in [1u64, 9] {
+            check(&cg, pins.clone(), m, &["ax8860_matmul"; 2], lim);
+        }
+        for n in [4u64, 144] {
+            let g = dense(64, 512, n, 0);
+            check(&g, pins.clone(), 9, &["ax8860_matmul"], lim);
+        }
+    }
+    let bg = matmul_graph(&[3, 0, 256], &[3, 144, 256], &[3, 0, 144], true);
+    let ks = "most=256 joined=2 bf16_buffers=2 bf16_ahead=1 buffers=2 ahead=1 \
+              fp4_pass_in=512 fp8_pass_in=512 w4a8_buffers=2 w4a8_ahead=1 w4a8_pass_in=256";
+    for form in ["bf16", "mxfp4p", "mxfp8p", "nvfp4p", "w4a8p"] {
+        let mut p = Parity::new(&bg, Pins::all(named(form).unwrap()).activations(BF16_FORM));
+        for k in ks.split_whitespace() {
+            p.device.knobs.parse(&format!("ax8860_matmul:{k}")).unwrap();
+        }
+        let inp = p.inputs(&[(Rows, 4)]);
+        assert!(p.step(&[(Rows, 4)], &inp, &["ax8860_matmul"]) < 2.5e-2);
+    }
+}
+
+#[test]
+fn quantized_beats_bf16() {
+    for m in [1u64, 64] {
+        let bf = sim_cycles("bf16", m, 4096, 4096);
+        for f in ["mxfp8p", "mxfp4p", "nvfp4p", "w4a8p"] {
+            assert!(sim_cycles(f, m, 4096, 4096) < bf);
+        }
+    }
+}
+
+#[test]
+fn prefill_tiles_rows() {
+    let g_pre = chain(&[Dim::bounded(Rows, 256)], 5120, 5120, 1);
+    let p_pre = lower(&g_pre, 0, &[(Rows, 128)], &device(bf16_pins())).unwrap();
+    assert!(p_pre.steps[1].kernel.load(128).unwrap().reads[1] <= (5120 * 5120 * 2 * 2) as f64);
+}
+
+#[test]
+fn stitches_two_stages() {
+    let (mut s, mut w) = (3u32, vec![0.0f32; 128]);
+    for v in &mut w {
+        s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        *v = (s >> 8) as f32 / (1 << 23) as f32 - 1.0;
+    }
+    assert!(sqnr_db(&w, &unpack_w4_s4(&pack_w4_s4(&w, 4, 32).unwrap())) > 18.0);
+    let (_, table, _) = pack_code2(&w, 4, 32, [-3, -1, 1, 3]).unwrap();
+    let matmul = MatMul {
         cores: 4,
         batch: 64,
         inputs: 2048,
         outputs: 4096,
         format: Format::S8 { scale: 1.0 },
-        codes: Some(tbl),
+        codes: Some(table),
     };
-    let single_blob = write_axmodel(&mm.module().unwrap()).unwrap();
-    let single_ns = simulate(&single_blob, &Costs::AX8860P).unwrap().total;
-    let stages = vec![
-        StageSpec {
-            name: "gate".into(),
-            input: "x".into(),
-            weight: "w_gate".into(),
-            output: "y_gate".into(),
-            matmul: mm,
-        },
-        StageSpec {
-            name: "up".into(),
-            input: "x".into(),
-            weight: "w_up".into(),
-            output: "y_up".into(),
-            matmul: mm,
-        },
-    ];
-    let mono = stitch_monokernel("qwen4_gate_up", &stages).unwrap();
-    assert!(print(&mono).unwrap().starts_with(".axasm 1\n"));
-    let mono_blob = write_axmodel(&mono).unwrap();
-    assert_eq!(read_axmodel(&mono_blob).unwrap().cores.len(), 4);
-    let mono_rep = simulate(&mono_blob, &Costs::AX8860P).unwrap();
-    assert_eq!(mono_rep.core_cycles.len(), 4);
-    assert!(mono_rep.total < 2.0 * single_ns - 80_000.0);
-    println!(
-        "MONOKERNEL 2-stage gate+up: {:.1} us vs 2x single {:.1} us (saved {:.1} us)",
-        mono_rep.total / 1e3,
-        2.0 * single_ns / 1e3,
-        (2.0 * single_ns - mono_rep.total) / 1e3
-    );
-    assert_eq!(c2.len(), 32);
+    let run = |m| simulate(&write_axmodel(m).unwrap(), &Costs::AX8860P).unwrap();
+    let stage = |name: &str| StageSpec {
+        name: name.into(),
+        input: "x".into(),
+        weight: format!("w_{name}"),
+        output: format!("y_{name}"),
+        matmul,
+    };
+    let both = stitch_monokernel("gate_up", &["gate", "up"].map(stage)).unwrap();
+    assert!(run(&both).total < 2.0 * run(&matmul.module().unwrap()).total - 80_000.0);
     assert_eq!(split_batches(130, 2048, 4096, 1).unwrap().len(), 4);
-    assert_eq!(w4a8_cmm_bytes(64, 2048, 4096, 4).unwrap() % CMM_ALIGN, 0);
+}
+
+#[test]
+fn gemm_multiplies_general() {
+    let graphs = [
+        dense(8, 21, 1, 0),
+        matmul_graph(&[0, 40], &[11, 40], &[0, 11], false),
+        matmul_graph(&[3, 0, 21], &[3, 11, 21], &[3, 0, 11], false),
+        matmul_graph(&[0, 21], &[0, 3, 5, 21], &[0, 3, 5], false),
+    ];
+    let mut bf = bf16_pins();
+    bf.outputs = named("bf16").unwrap();
+    let run = |g: &Graph, pins, rules: &[&str], lim| {
+        let mut p = Parity::new(g, pins);
+        p.device.knobs.parse("ax8860_gemm:tile_k=16").unwrap();
+        for rows in [1u64, 5] {
+            let inp = p.inputs(&[(Rows, rows)]);
+            assert!(p.step(&[(Rows, rows)], &inp, rules) < lim);
+        }
+    };
+    for g in &graphs {
+        run(g, Pins::default(), &["ax8860_gemm"], 5e-5);
+        run(g, bf.clone(), &["ax8860_gemm"], 1.2e-2);
+    }
+    // Step 2 uses `conv.bf16` for unaligned outputs.
+    for out_n in [11, 136] {
+        let mut g = chain(&[Dim::bounded(Rows, 8)], out_n, 32, 1);
+        let pad = |s: &mut Vec<DimExpr>| drop(s.splice(0..0, [1.into(), 1.into()]));
+        pad(&mut g.entries[0].inputs[0].ty.shape.0);
+        pad(&mut g.weights[1].ty.shape.0);
+        g.nodes[1..=4]
+            .iter_mut()
+            .for_each(|n| pad(&mut n.ty.shape.0));
+        run(&g, bf16_pins(), &["ax8860_gemm"; 2], 1.5e-2);
+        run(&g, bf.clone(), &["ax8860_gemm"; 2], 1.5e-2);
+    }
+    bf.outputs = named("f16").unwrap();
+    assert!(lower(&graphs[1], 0, &[(Rows, 2)], &device(bf)).is_err());
 }

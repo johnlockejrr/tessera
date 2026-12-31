@@ -6,6 +6,7 @@ use tessera_engine_hooks::{Error, Hooks, Kept, Lanes, Row, TapsBuf};
 use tessera_lower::Writer;
 use tessera_speculate_core::adaptive::{BatchAdaptive, SlotRates};
 pub(crate) use tessera_speculate_core::adaptive::{alloc_batch_drafts, init_adaptive, taps_slice};
+use tessera_speculate_core::admit::Ask;
 use tessera_speculate_core::follow::{pool_shape, sync_bytes_eq};
 pub use tessera_speculate_core::pool::{KeptPeer, check_ranked_pool};
 use tessera_speculate_core::pool::{
@@ -78,6 +79,23 @@ pub fn dual_grow_kv_pool(
 ) -> Result<bool, Error> {
     let cfg = (min_pages, core.pool[0]);
     dual_grow_pool(&mut *core.target, &mut core.kept, peer, cfg, sync)
+}
+
+/// Pre-grows best-effort before enforcing hard admission capacity.
+pub(crate) fn grow_admit(
+    core: &mut BatchCore<'_>,
+    peer: &mut impl KeptPeer,
+    (soft, hard): (usize, usize),
+    required: bool,
+) -> Result<bool, Error> {
+    let mut grew = false;
+    if soft > hard {
+        grew |= grow_admit_pool(core, peer, soft, false)?;
+    }
+    if hard > core.kept.as_ref().map_or(0, Kept::pool_pages) {
+        grew |= grow_admit_pool(core, peer, hard, required)?;
+    }
+    Ok(grew)
 }
 
 /// Broadcasts admission KV growth before entering collective resize.
@@ -324,27 +342,91 @@ pub fn admit_kept_queue(
     let exact = reuse && core.target.exact_tail_reusable();
     let mut out = Vec::new();
     let c_max = core.target.bounded_c_max();
-    while let Some(raw_len) = core.waiting.front().map(|(r, _)| r.tokens.len()) {
-        let front_len = c_max.map_or(raw_len, |c| raw_len.min(c));
-        if out.is_empty()
-            && let Some(need) = core
+    let gated = core.target.lanes().is_some() && c_max.is_none();
+    let max_pages = dual_max_pool_pages(core, peer);
+    let mut grow_capped = core
+        .kept
+        .as_ref()
+        .is_none_or(|k| k.pool_pages() >= max_pages);
+    if !core.waiting.is_empty()
+        && let Some((batch_soft, first_soft, first_hard)) = core.kept.as_mut().and_then(|k| {
+            let items = core.waiting.iter().map(|(r, _)| {
+                let raw_len = r.tokens.len();
+                let front_len = c_max.map_or(raw_len, |c| raw_len.min(c));
+                let ok = reuse && r.visual.is_none() && r.prompt_logprobs.is_none();
+                let limit = (usize::from(ok) * raw_len.saturating_sub(1)).min(front_len);
+                (&r.tokens[..front_len], limit, r.steering.namespace)
+            });
+            k.admit_batch_grow(items, (exact, already_busy, max_pages), |pool, busy, ex| {
+                !gated || core.admit.admit(Ask::of(pool, busy, ex))
+            })
+        })
+    {
+        if batch_soft > first_soft.max(first_hard) {
+            grow_admit_pool(core, peer, batch_soft, false)?;
+            if core
                 .kept
                 .as_ref()
-                .and_then(|k| k.grow_needed_for_admit(front_len))
-        {
-            grow_admit_pool(core, peer, need, !already_busy)?;
+                .is_some_and(|k| k.pool_pages() < batch_soft)
+            {
+                grow_capped = true;
+            }
         }
-        let (busy, gated) = (
-            already_busy || !out.is_empty(),
-            core.target.lanes().is_some() && c_max.is_none(),
-        );
-        let (req, _) = core.waiting.front().expect("waiting request");
-        let ok = reuse && req.visual.is_none() && req.prompt_logprobs.is_none();
+        let cur = core.kept.as_ref().map_or(0, Kept::pool_pages);
+        if first_soft > cur || first_hard > cur {
+            grow_admit(core, peer, (first_soft, first_hard), !already_busy)?;
+            if core
+                .kept
+                .as_ref()
+                .is_some_and(|k| k.pool_pages() < first_soft)
+            {
+                grow_capped = true;
+            }
+        }
+    }
+    while let Some(raw_len) = core.waiting.front().map(|(r, _)| r.tokens.len()) {
+        let front_len = c_max.map_or(raw_len, |c| raw_len.min(c));
+        let (ok, ns) = core
+            .waiting
+            .front()
+            .map(|(r, _)| {
+                (
+                    reuse && r.visual.is_none() && r.prompt_logprobs.is_none(),
+                    r.steering.namespace,
+                )
+            })
+            .expect("waiting request");
         let limit = usize::from(ok) * raw_len.saturating_sub(1);
-        let ns = req.steering.namespace;
+        if !out.is_empty()
+            && !grow_capped
+            && core.kept.as_mut().is_some_and(|k| {
+                let (req, _) = core.waiting.front().expect("waiting request");
+                k.admit_grow(
+                    &req.tokens[..front_len],
+                    limit.min(front_len),
+                    (exact, 0),
+                    ns,
+                )
+                .is_some_and(|(soft, _)| soft > k.pool_pages())
+            })
+        {
+            break;
+        }
+        let busy = already_busy || !out.is_empty();
+        let (req, _) = core.waiting.front().expect("waiting request");
         let extra = core.kept.as_mut().map_or(front_len, |k| {
             k.admit_need(&req.tokens[..front_len], limit.min(front_len), 0, ns)
         });
+        if out.is_empty() {
+            let headroom = usize::from(gated && busy) * core.headroom;
+            if let Some(need) = core
+                .kept
+                .as_ref()
+                .and_then(|k| k.admit_grow_pages(front_len, extra, headroom))
+            {
+                grow_admit_pool(core, peer, need, !already_busy)?;
+            }
+        }
         let Some((slot, adopt)) = core.admit_front((gated, busy, extra), |kept, req| {
             kept.admit_scoped(&req.tokens, limit, (exact, 0), ns)
                 .map(|a| (a.slot, a))
@@ -388,6 +470,7 @@ pub struct DualCfg {
     pub(crate) moe: Option<(usize, usize)>,
     pub pending_timing: Option<(u32, f64)>,
     pub tap_width: usize,
+    pub prefill_order: usize,
     pub interleave: Box<dyn Interleave>,
 }
 
@@ -407,10 +490,16 @@ impl DualCfg {
         let slots = target.slots().min(drafter_slots);
         let max_ctx = drafter_ctx.map_or(target.context(), |c| target.context().min(c));
         let spec_len = SpecLen::fixed(max_k).with_cost(cost);
-        let mut cfg = Self::of(spec_len, target.moe_shape());
+        let mut cfg = Self::of_target(spec_len, target);
         cfg.tap_width = tap_width;
         cfg.interleave = Box::new(Cooldown::from_knobs(&|k, n| target.knob(k, n)));
         Ok((BatchCore::new(target, slots, max_ctx, true), cfg))
+    }
+
+    pub(crate) fn of_target(spec_len: SpecLen, target: &dyn Hooks) -> Self {
+        let mut cfg = Self::of(spec_len, target.moe_shape());
+        cfg.prefill_order = target.knob("batch", "prefill_order").unwrap_or(0).min(2);
+        cfg
     }
 
     pub(crate) fn of(spec_len: SpecLen, moe: Option<(usize, usize)>) -> Self {
@@ -423,6 +512,7 @@ impl DualCfg {
             moe,
             pending_timing: None,
             tap_width: 0,
+            prefill_order: 0,
             interleave: Box::new(Cooldown::default()),
         }
     }
@@ -439,6 +529,9 @@ impl DualCfg {
         let mut next = self.boot_spec.tuned(knob);
         next.sync_timing(&timing);
         self.apply_spec_len(next);
+        if let Some(o) = knob("batch", "prefill_order") {
+            self.prefill_order = o.min(2);
+        }
         self.interleave = Box::new(Cooldown::from_knobs(knob));
         self.spec_sync = true;
     }
@@ -545,6 +638,16 @@ pub fn pack_round_timing(
 }
 
 impl<'a, D: super::round::SlotDraft<'a>> super::round::Round<'a, D> {
+    /// Records monotonic admission order for `slot`.
+    pub(crate) fn note_arrival(&mut self, slot: u32) {
+        let s = slot as usize;
+        if s >= self.slot_arrival.len() {
+            self.slot_arrival.resize(s + 1, 0);
+        }
+        self.slot_arrival[s] = self.next_arrival;
+        self.next_arrival = self.next_arrival.wrapping_add(1);
+    }
+
     /// Warms PLE entries for live anchor (and draft) rows.
     pub fn warm_ple_rows(&mut self, finished: Option<&[bool]>, with_drafts: bool) {
         if !self.core.target.has_ple() {
@@ -574,5 +677,62 @@ impl<'a, D: super::round::SlotDraft<'a>> super::round::Round<'a, D> {
 
     pub fn warm_ple(&mut self, finished: Option<&[bool]>) {
         self.warm_ple_rows(finished, true);
+    }
+}
+
+impl<'a, D: super::round::RoundDraft<'a>> super::round::Round<'a, D> {
+    /// Runs tap-free prefill if every slice skips taps.
+    pub fn fill_if_no_taps(
+        &mut self,
+        rows: &[Row],
+        packed: &[super::round::Packed<D::Pre>],
+        floors: impl FnOnce(&mut D) -> &mut [usize],
+    ) -> Result<bool, Error> {
+        if packed
+            .iter()
+            .any(|s| D::taps_at(self, &s.seq, s.pos0 + s.len))
+        {
+            return Ok(false);
+        }
+        let early = self.core.target.yoco_tail() > 0
+            && packed.iter().all(|s| {
+                let need = D::yoco_tail(self, &s.seq);
+                need > 0 && s.seq.request.tokens.len().saturating_sub(s.pos0 + s.len) >= need
+            });
+        let plain = D::plain_fill(self);
+        fill_yoco_prefill(
+            self.core.target,
+            rows,
+            packed,
+            Some(floors(&mut self.draft)),
+            (early, plain),
+        )?;
+        Ok(true)
+    }
+}
+
+/// Fills a tap-free prefill batch, using `Wants::EARLY` when `early`.
+pub(crate) fn fill_yoco_prefill<P>(
+    target: &mut dyn Hooks,
+    rows: &[Row],
+    packed: &[super::round::Packed<P>],
+    slot_floor: Option<&mut [usize]>,
+    (early, plain): (bool, bool),
+) -> Result<(), Error> {
+    if early {
+        let tail = target.yoco_tail();
+        if tail > 1
+            && let Some(floors) = slot_floor
+        {
+            for s in packed {
+                let f = &mut floors[s.seq.slot as usize];
+                *f = (*f).max(s.pos0 + s.len + tail - 1);
+            }
+        }
+        target.fill_early_local(rows)
+    } else if plain {
+        target.fill_no_taps_local(rows)
+    } else {
+        target.fill_local(rows)
     }
 }

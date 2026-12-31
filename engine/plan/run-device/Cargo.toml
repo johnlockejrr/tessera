@@ -11,9 +11,11 @@ default = []
 cuda = ["tessera-run/cuda", "tessera-gpukit/cuda"]
 rocm = ["tessera-run/rocm", "tessera-gpukit/rocm"]
 intel = ["tessera-run/intel", "tessera-gpukit/intel"]
+ax8860 = ["tessera-run/ax8860", "tessera-gpukit/ax8860"]
 
 [dependencies]
 tessera-run = { workspace = true }
+tessera-run-rank = { workspace = true }
 tessera-steps = { workspace = true }
 tessera-engine-settings = { workspace = true }
 tessera-gpukit = { workspace = true }

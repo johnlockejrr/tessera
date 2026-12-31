@@ -8,11 +8,11 @@ use tessera_graph::{Dim, Graph};
 use tessera_interp::{Tensor, run};
 use tessera_kernels as _;
 use tessera_lower::form::named;
-use tessera_lower::{Backend, Device, Pins, Plan, Settings, Source, lower};
+use tessera_lower::{Backend, Compute, Device, Pins, Plan, Settings, Source, lower};
 use tessera_metal_linear as _;
 use tessera_rule_cases::testing::head_rows;
 use tessera_run_device::testing::host;
-use tessera_testkit::{Noise, cosine_f32, graphs, max_abs_diff};
+use tessera_testkit::{Noise, graphs, max_abs_diff};
 
 /// `k` inputs to `n` outputs, at most `max_rows` rows.
 fn linear(max_rows: u64, k: u64, n: u64) -> Graph {
@@ -31,11 +31,7 @@ fn matches_cpu(
     let want = run(g, weights, 0, std::slice::from_ref(&x)).unwrap();
     let got = run_floats(plan, settings, weights, &[x]);
     let (got, want) = (got.floats().unwrap(), want[0].floats().unwrap());
-    assert!(got.iter().all(|v| v.is_finite()), "non-finite {case}");
-    assert!(want.iter().all(|v| v.is_finite()));
-    let off = max_abs_diff(got, want);
-    let cos = cosine_f32(got, want);
-    assert!(off < 2e-3 && cos > 0.99999, "{case}: off={off:e} cos={cos}");
+    tessera_rule_cases::testing::close(got, want, 2e-3, 0.99999, case);
 }
 
 /// Seed, forms, `(k, n)` shapes, rows, and `block_metal` knobs.
@@ -93,6 +89,7 @@ const G32: &[&str] = &[
 ];
 const FP8: &[&str] = &["fp8_g128"];
 const INT4: &[&str] = &["int4_g32"];
+const MX: &[&str] = &["mxfp8", "mxint8"];
 const ROWS: &[usize] = &[1, 2, 3, 4, 5, 7, 8, 9];
 
 #[test]
@@ -127,27 +124,9 @@ fn split_k_matches() {
         true,
         &[
             (131, G32, &[(2080, 577), (2304, 576)], &[5, 6, 7, 8], &[]),
-            (
-                137,
-                &["mxfp8", "mxint8"],
-                &[(2080, 128), (2048, 67)],
-                &[1, 4],
-                &[],
-            ),
-            (
-                139,
-                &["mxfp8", "mxint8"],
-                &[(2080, 241)],
-                &[1, 4, 8],
-                &["mx_cols=4"],
-            ),
-            (
-                141,
-                &["mxfp8", "mxint8"],
-                &[(2080, 128)],
-                &[1, 2, 4],
-                &["mx_cols=2"],
-            ),
+            (137, MX, &[(2080, 128), (2048, 67)], &[1, 4], &[]),
+            (139, MX, &[(2080, 241)], &[1, 4, 8], &["mx_cols=4"]),
+            (141, MX, &[(2080, 128)], &[1, 2, 4], &["mx_cols=2"]),
             (
                 149,
                 &["q8_0", "int4_g32"],
@@ -183,19 +162,12 @@ fn split_k_select() {
         let mut want = vec!["block_metal_int4_g32"];
         if want_splits > 1 {
             want.push("block_metal_reduce");
-            assert_eq!(
-                first_launch(m, n, k, "apple9", &[]).2,
-                want_splits,
-                "{m}x{n}x{k}"
-            );
+            assert_eq!(grid(&plan.steps[0]).1, want_splits, "{m}x{n}x{k}");
         }
         assert_eq!(names(&plan), want, "{m}x{n}x{k}");
     }
     for fname in ["rocmfp4", "rocmfp4_fast", "rocmfp2"] {
-        let dev = Device::guess(&host())
-            .on(asked("metal", "apple9"))
-            .favoring("block_metal")
-            .pinned(Pins::all(named(fname).unwrap()));
+        let dev = metal_dev("apple9", &[]).pinned(Pins::all(named(fname).unwrap()));
         for m in [1u64, 4, 8] {
             let plan = lower(&linear(16, 512, 1024), 0, &[(Rows, m)], &dev).unwrap();
             assert_eq!(names(&plan)[0], format!("block_metal_{fname}"));
@@ -317,10 +289,7 @@ fn mx8_chip_schedule() {
         let got = launch_as(fname, dims, arch, &[]);
         assert_eq!(got, want, "{fname} {dims:?} {arch}");
     }
-    let m5s_dev = Device::guess(&host())
-        .on(m5_max())
-        .favoring("block_metal")
-        .pinned(Pins::all(form));
+    let m5s_dev = dev_on(m5_max(), Pins::all(form), Compute::Exact).favoring("block_metal");
     let p_m5s = lower(&linear(16, 12288, 1024), 0, &[(Rows, 8)], &m5s_dev).unwrap();
     assert_eq!(grid(&p_m5s.steps[0]), (128, 4, 128));
     // Unsupported mx_cols values are rejected.

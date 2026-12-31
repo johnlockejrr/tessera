@@ -31,6 +31,7 @@ super::serve_entry!("generate" {
         Flag::switch("--guided"),
         Flag::text("--steering-profile","<paths>"),
         Flag::text("--steering-force","<scale>"),
+        Flag::text("--steering-mode","<mode>"),
         super::bounded::MODE,
         Flag::count("--bounded-kv-prefix", "<tokens>"),
         Flag::text("--bounded-kv-bias-scale", "<scale>"),
@@ -310,15 +311,16 @@ pub(crate) fn spec_warm_rows(
     base.max(high)
 }
 
-/// Speculative decode warm cap accounting for `spec.suffix_max`.
+/// Speculative decode warm cap across suffix, wide, and slots.
 pub(super) fn warm_spec_cap(o: &Options, engine: &Engine, draft_k: usize, own: usize) -> usize {
     let knob = engine.knob_reader();
     let suf = usize::from(knob("spec", "suffix_min").unwrap_or(4) > 0)
         * knob("spec", "suffix_max").unwrap_or(15);
-    let cap = engine
-        .chunk(o.max_batch_rows)
-        .min(engine.context().min(256));
-    spec_warm_rows(o.slots, draft_k, own, suf, cap)
+    let wb = knob("spec", "wide_block").unwrap_or(0);
+    let vr = knob("batch", "verify_rows").unwrap_or(0);
+    let (k, hi) = super::spec_warm_ceiling(o.slots, (draft_k, wb), (suf, vr));
+    let cap = engine.chunk(o.max_batch_rows).min(engine.context().min(hi));
+    spec_warm_rows(o.slots, k, own, suf, cap)
 }
 
 /// Offline checks always cover all buckets.
@@ -378,32 +380,27 @@ pub(super) fn check_lowering(
             }
             Ok(fell)
         });
-        match res {
-            Ok(true) if o.require_fast_path => {
-                Err("lowering fell off fast path and --require-fast-path is set".into())
-            }
-            Ok(_) => Ok(()),
-            Err(e) => Err(e),
-        }
+        res.and_then(|fell| {
+            (!fell || !o.require_fast_path)
+                .then_some(())
+                .ok_or_else(|| "lowering fell off fast path and --require-fast-path is set".into())
+        })
     } else {
         Ok(())
     };
     agree_verdict(engine, &lowered)?;
-    let Some(only) = selection else {
-        return Ok(());
-    };
+    let Some(only) = selection else { return Ok(()) };
     let selected = |r: &usize| only.is_empty() || only.contains(r);
     if !checking {
-        let mut minimal = vec![("decode", 1, false, 1)];
-        if chunk >= 2 {
-            minimal.push(("prefill", 2, true, 2));
-        }
-        for (kind, rows, prefill, context) in minimal {
-            if !selected(&rows) {
+        for (kind, rows, prefill, context) in [("decode", 1, false, 1), ("prefill", 2, true, 2)] {
+            if (rows == 2 && chunk < 2) || !selected(&rows) {
                 continue;
             }
-            let w = engine.warm_minimal(rows, prefill);
-            let r = warm_bucket((false, show, true), (kind, rows, context), w);
+            let r = warm_bucket(
+                (false, show, true),
+                (kind, rows, context),
+                engine.warm_minimal(rows, prefill),
+            );
             agree_verdict(engine, &r)?;
         }
     }
@@ -448,6 +445,10 @@ pub(super) fn check_lowering(
     }
     warming.finish();
     engine.building(o.progress.root());
+    if !checking && engine.integrated() {
+        let _ = (chunk >= 256 && selected(&chunk)).then(|| engine.warm_at(chunk, true, chunk));
+        let _ = engine.trim_scratch();
+    }
     Ok(())
 }
 
@@ -539,7 +540,12 @@ pub(super) fn seated(
         m.tune = tune;
         m.recall = recall;
     });
-    feed
+    let w = load
+        .options
+        .knobs()
+        .get("batch", "admit_wait_ms")
+        .unwrap_or(2);
+    feed.with_admit(load.options.slots, w)
 }
 
 /// A model's graph and weights, kept for each reload.
@@ -682,8 +688,9 @@ pub(super) fn step_serve(
         batch.settle().map_err(|e| e.to_string())?;
     }
     super::priority::drain_jobs(batch, ready, gates);
+    // Paging counts as idle, so other models may take room.
     if Pager::advance(pager, batch, ranked).map_err(|e| e.to_string())? {
-        return Ok(true);
+        return Ok(false);
     }
     if batch.busy()
         && let Some(gates) = gates
@@ -708,6 +715,10 @@ fn serve(
     let park = |b: Batch| b.park().map_err(|e| e.to_string());
     let step = || -> Result<Stopped, String> {
         loop {
+            // A paging seat asks for its next step.
+            if pager.is_some() {
+                seat.asker().nudge();
+            }
             match seat.next() {
                 Turn::Step { admit } => batch.admitting(admit),
                 Turn::Leave => return Ok(Stopped::Left(park(batch)?)),

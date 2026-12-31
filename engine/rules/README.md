@@ -4,7 +4,12 @@
 <table>
 <tr><th>Folder</th><th>Crate</th><th>Description</th></tr>
 <tr><td><a href="attention">attention/</a></td><td>tessera-attention</td><td>Attention kernels for the CPU and the GPU, registered as lowering rules</td></tr>
+<tr><td><a href="ax8860-attention">ax8860-attention/</a></td><td>tessera-ax8860-attention</td><td>AX8860P rules for kept rows, rotary positions and attention</td></tr>
+<tr><td><a href="ax8860-axk">ax8860-axk/</a></td><td>tessera-ax8860-axk</td><td>Builds AX8860P kernels from .axk files for lowering rules</td></tr>
+<tr><td><a href="ax8860-delta">ax8860-delta/</a></td><td>tessera-ax8860-delta</td><td>AX8860P rules for causal depthwise conv and gated delta</td></tr>
+<tr><td><a href="ax8860-experts">ax8860-experts/</a></td><td>tessera-ax8860-experts</td><td>AX8860P lowering rules for routed experts</td></tr>
 <tr><td><a href="ax8860-linear">ax8860-linear/</a></td><td>tessera-ax8860-linear</td><td>AX8860P Neutron v7 linear matmul lowering rules</td></tr>
+<tr><td><a href="ax8860-rows">ax8860-rows/</a></td><td>tessera-ax8860-rows</td><td>AX8860P row norm, elementwise, gather and argmax rules</td></tr>
 <tr><td><a href="cases">cases/</a></td><td>tessera-rule-cases</td><td>Runs JSON lowering cases: pick checks and GPU parity</td></tr>
 <tr><td><a href="composites">composites/</a></td><td>tessera-composites</td><td>Named composites: the ports and values a rule reads, checked against traces</td></tr>
 <tr><td><a href="cpu">cpu/</a></td><td>tessera-cpu</td><td>CPU kernels for matmuls: short bodies over a dot primitive</td></tr>
@@ -55,9 +60,11 @@
 <tr><td><a href="metal-flash">metal-flash/</a></td><td>tessera-metal-flash</td><td>Metal flash attention kernels, registered as lowering rules</td></tr>
 <tr><td><a href="metal-kernels">metal-kernels/</a></td><td>tessera-metal-kernels</td><td>Metal argmax, batched matmul, convolution and rope kernels, registered as lowering rules</td></tr>
 <tr><td><a href="metal-linear">metal-linear/</a></td><td>tessera-metal-linear</td><td>Metal matmul, stacked and MoE kernels, registered as lowering rules</td></tr>
+<tr><td><a href="metal-linear-tx">metal-linear-tx/</a></td><td>tessera-metal-linear-tx</td><td>Metal 4 tensor-op stacked and linear lowering rules</td></tr>
 <tr><td><a href="metal-mhc">metal-mhc/</a></td><td>tessera-metal-mhc</td><td>Metal HyperConn, mHC, norm-gate and wide-residual kernels, registered as lowering rules</td></tr>
 <tr><td><a href="metal-trellis">metal-trellis/</a></td><td>tessera-metal-trellis</td><td>Metal dense and picked trellis matmuls, registered as lowering rules</td></tr>
 <tr><td><a href="metal-trellis-a8">metal-trellis-a8/</a></td><td>tessera-metal-trellis-a8</td><td>Metal int8 activation prefill for rotated pmul1x-f16 trellis on tensor ops</td></tr>
+<tr><td><a href="metal-trellis-pg">metal-trellis-pg/</a></td><td>tessera-metal-trellis-pg</td><td>Metal 4 picked-group trellis tensor-op and split-NR lowering rules</td></tr>
 <tr><td><a href="p2p-ce">p2p-ce/</a></td><td>tessera-p2p-ce</td><td>Copy-Engine DMA collectives, pluggable wire codecs and grid sums</td></tr>
 <tr><td><a href="resident">resident/</a></td><td>tessera-resident</td><td>Runs one persistent kernel per rank, with its host proxy</td></tr>
 <tr><td><a href="rocm-dflash">rocm-dflash/</a></td><td>tessera-rocm-dflash</td><td>ROCm fused DFlash bridge and refine kernels</td></tr>
@@ -65,6 +72,7 @@
 <tr><td><a href="rocm-linear">rocm-linear/</a></td><td>tessera-rocm-linear</td><td>ROCm linear matmul, trellis MMA, and MoE lowering rules</td></tr>
 <tr><td><a href="rows">rows/</a></td><td>tessera-rows</td><td>Portable row norm, softmax, sum, mean and L2 clip rules</td></tr>
 <tr><td><a href="rules">rules/</a></td><td>tessera-rules</td><td>Links every lowering rule crate</td></tr>
+<tr><td><a href="sites">sites/</a></td><td>tessera-sites</td><td>Patterns that lowering rules match at tree nodes</td></tr>
 <tr><td><a href="tree-attn">tree-attn/</a></td><td>tessera-tree-attn</td><td>Exact tree-topology MLA/GQA/DSA attention, tree-causal masking, and accepted-path KV compaction rules</td></tr>
 <tr><td><a href="tree-kda">tree-kda/</a></td><td>tessera-tree-kda</td><td>CPU and CUDA tree-topology KDA and conv verification kernels</td></tr>
 <tr><td><a href="views">views/</a></td><td>tessera-views</td><td>Portable view, gather, cast, mask and Hadamard rules</td></tr>

@@ -4,8 +4,8 @@ use tessera_graph::{Act, Stage};
 use tessera_linear::Product;
 use tessera_lower::form::F32_FORM;
 use tessera_lower::kernels::MapStage;
-use tessera_lower::sites::Coded;
 use tessera_lower::{Arg, Launch, Shape, Step, T, Term, Tree};
+use tessera_sites::Coded;
 
 /// A post-op code and two scales for `ml_post`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -83,7 +83,7 @@ impl Post {
 }
 
 /// Peels `ReLU^2` or `ReLU(cap * tanh(x / cap))^2` at `at`.
-pub(crate) fn match_relu2(tree: &Tree, at: T) -> Option<(T, u32, f32)> {
+pub fn match_relu2(tree: &Tree, at: T) -> Option<(T, u32, f32)> {
     let ok = |n: T| matches!(tree.node(n).form.name(), "f32" | "bf16");
     let node = tree.node(at);
     if node.term != Term::Stage(Stage::Mul) || node.args.len() != 2 || node.args[0] != node.args[1]

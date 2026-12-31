@@ -33,15 +33,26 @@ pub fn available() -> Option<Backend> {
     if cfg!(target_os = "macos") {
         return Some(Backend::Metal);
     }
-    // Runtimes load only at dispatch, unless both are built.
-    match (cfg!(feature = "cuda"), cfg!(feature = "rocm")) {
-        (true, true) if !cuda_ready() && rocm_ready() => Some(Backend::Rocm),
-        (true, _) => Some(Backend::Cuda),
-        (false, true) => Some(Backend::Rocm),
-        (false, false) if cfg!(feature = "intel") => Some(Backend::Intel),
-        (false, false) if cfg!(feature = "ax8860") => Some(Backend::Ax8860),
-        (false, false) => None,
+    let built_list = [
+        (cfg!(feature = "cuda"), Backend::Cuda),
+        (cfg!(feature = "rocm"), Backend::Rocm),
+        (cfg!(feature = "intel"), Backend::Intel),
+        (cfg!(feature = "ax8860"), Backend::Ax8860),
+    ];
+    let count = built_list.iter().filter(|(on, _)| *on).count();
+    if count == 0 {
+        return None;
     }
+    if count == 1 {
+        return built_list.iter().find(|(on, _)| *on).map(|(_, b)| *b);
+    }
+    // Probe built runtimes in priority order when multiple exist.
+    for &(on, backend) in &built_list {
+        if on && ready(backend) {
+            return Some(backend);
+        }
+    }
+    built_list.iter().find(|(on, _)| *on).map(|(_, b)| *b)
 }
 
 /// Whether `backend` can run kernels here.
@@ -100,7 +111,7 @@ fn present(backend: Backend) -> bool {
         Backend::Rocm => any(&["/dev/kfd"]),
         // Common Intel display devices must not stop a CPU run.
         Backend::Intel => false,
-        Backend::Ax8860 => any(&["/opt/lib/libax_engine.so"]),
+        Backend::Ax8860 => any(&["/opt/lib/libax_interpreter.so"]),
     }
 }
 
@@ -112,7 +123,7 @@ pub fn missing() -> Option<String> {
     #[allow(unused_mut)]
     let mut why: Vec<String> = Vec::new();
     #[cfg(feature = "cuda")]
-    if let Err(e) = crate::cuda::driver::driver() {
+    if let Err(e) = crate::cuda::driver::init() {
         why.push(e.to_string());
     }
     #[cfg(feature = "rocm")]
@@ -136,10 +147,10 @@ pub fn pressure(gpu: Option<Backend>, ordinal: usize) -> Snapshot {
     }
 }
 
-/// Whether a CUDA driver loads on this host.
+/// Whether a CUDA driver loads and `cuInit` succeeds.
 fn cuda_ready() -> bool {
     #[cfg(feature = "cuda")]
-    return crate::cuda::driver::driver().is_ok();
+    return crate::cuda::driver::init().is_ok();
     #[cfg(not(feature = "cuda"))]
     false
 }

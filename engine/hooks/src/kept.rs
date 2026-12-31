@@ -50,7 +50,7 @@ pub const EXACT_SPLIT_MIN_PROMPT: usize = 512;
 tessera_lower::knob_table! {
     kernel "kv" as KvTailKnobs;
     // Tokens left before prompt end for stateful prefix checkpoints.
-    exact_tail_split = EXACT_TAIL_SPLIT, knob 1..=usize::MAX as u64;
+    exact_tail_split = EXACT_TAIL_SPLIT, knob 0..=usize::MAX as u64;
 }
 
 /// Long prompt ends take this host ID or the next.
@@ -240,7 +240,7 @@ pub struct Kept {
     pub(crate) runs: Vec<Option<RunId>>,
     /// Retained exact-tail runs pinned to their physical slots.
     pub(crate) exact: Vec<Option<ExactSlot>>,
-    /// Carried YOCO floor from an adopted prefix per slot.
+    /// Carried rewind floor from an adopted prefix per slot.
     pub(crate) carry: Vec<usize>,
     /// Max tokens past a prompt boundary before sliding rings wrap.
     pub(crate) ring_slack: usize,
@@ -380,15 +380,14 @@ impl Kept {
         min != 0 && self.pool_pages() * 100 > min * percent && self.is_idle()
     }
 
-    /// Pages needed to admit `prompt_len` when pool is short.
+    /// Pages needed to admit `prompt_len` without evicting retained runs.
     pub fn grow_needed_for_admit(&self, prompt_len: usize) -> Option<usize> {
         if self.laned.is_none() || self.free.is_empty() {
             return None;
         }
         let page = self.pool.page_size();
-        let need_rows = self.need(prompt_len);
-        let need_pages = need_rows.div_ceil(page);
-        let shortfall = (self.pool.promised() + need_pages).saturating_sub(self.pool.spare());
+        let need_pages = self.need(prompt_len).div_ceil(page);
+        let shortfall = (self.pool.promised() + need_pages).saturating_sub(self.pool.free_pages());
         (shortfall > 0).then(|| self.pool.pages_total() + shortfall)
     }
 
@@ -488,7 +487,7 @@ impl Kept {
                 if let Ok(adopted) = self.pool.adopt(entry.run, skip, worst) {
                     let slot = self.pool.pages(adopted).ok()?[0];
                     self.bind(slot, adopted, skip);
-                    self.carry[slot as usize] = entry.yoco_floor.min(skip);
+                    self.carry[slot as usize] = entry.floor.max(entry.yoco_floor).min(skip);
                     // Marks may keep the cut tail for its owner.
                     if cut {
                         self.evicted = tail_text(entry.tail).map(|t| (slot, t, entry.steer_ns));
@@ -541,7 +540,7 @@ impl Kept {
                     let entry = self.take_tail(src).expect("matched exact slot");
                     self.free.remove(idx);
                     self.bind(src, adopted, skip);
-                    self.carry[src as usize] = entry.yoco_floor.min(skip);
+                    self.carry[src as usize] = entry.floor.max(entry.yoco_floor).min(skip);
                     return Some(ExactAdopt::new((src, src), skip, restored, entry.snaps));
                 }
                 Err(tessera_kv::Error::NoRoom(_)) => return None,
@@ -966,7 +965,7 @@ impl Kept {
         let floor = if self.rewind_stride > 0 {
             peak.saturating_sub(self.ring_slack)
         } else {
-            usize::MAX
+            0
         };
         let yoco_floor = std::mem::take(&mut self.carry[slot as usize]);
         if let Some(run) = self.retain_slot(slot, rows) {
